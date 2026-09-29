@@ -102,6 +102,8 @@ SWAY_AMP_Z            = 0.008  # Vertical breathing drift (m)
 PUNCH_DURATION        = 0.30   # 3-Phase spring punch duration (s)
 PUNCH_IMPULSE         = 22.0   # Normal punch impact force
 SPIN_PUNCH_MULT       = 2.4    # Multiplier for 360 Tornado Spin Punch
+PUNCH_FORWARD_DOT     = 0.22   # Min facing alignment to count as a punch hit
+SPIN_PUNCH_FORWARD_DOT = 0.05  # Spin punch is more forgiving
 PICKUP_RADIUS         = 1.55   # Search distance to lift objects / guns
 PICKUP_LIFT_TIME      = 0.20   # Time for smooth lift from floor to overhead (s)
 THROW_VELOCITY        = 13.5   # Forward launch speed for thrown objects
@@ -109,6 +111,23 @@ THROW_UP_VELOCITY     = 5.2    # Upward arc for thrown objects
 HOLD_CLEARANCE_FWD    = 0.50   # Safe forward distance for held objects to prevent clipping
 HOLD_CLEARANCE_Z      = 0.44   # Safe height for carried objects
 THROW_GRACE_TIME      = 0.30   # Duration to ignore player-prop collision upon release (s)
+WEAPON_DROP_FORWARD   = 0.72   # Drop distance in front of the puppet
+BICYCLE_KICK_DURATION = 0.36   # Mid-air bicycle kick window (s)
+BICYCLE_KICK_COOLDOWN = 0.55   # Time between mid-air kicks (s)
+BICYCLE_KICK_IMPULSE  = 28.0   # Bicycle kick hit force
+KNOCKDOWN_BALANCE     = 40     # Balance below this = knockdown (no instant re-footing)
+PLAYER_MAX_HEALTH     = 100.0
+PLAYER_RESPAWN_TIME   = 2.0
+PLAYER_BLAST_DAMAGE   = 38.0   # Max HP damage at explosion epicenter
+PLAYER_BLAST_IMPULSE_CAP = 42.0
+FALL_DAMAGE_SPEED     = 14.0   # Vertical impact speed that starts fall damage
+FALL_DAMAGE_SCALE     = 4.0
+MAX_GRENADES          = 8
+GRENADE_PICKUP_COUNT  = 2
+MAX_ACTIVE_GRENADES   = 8
+SFX_VOICE_COUNT       = 6      # Concurrent voices per sound
+SFX_ATTENUATION       = 0.085  # Distance volume falloff
+KNOCKOUT_VEL_DAMP     = 8.0    # Horizontal damping while stunned
 
 # Memory Efficiency & Particle/VFX Pool Caps
 MAX_ACTIVE_CASINGS    = 24     # Maximum simultaneous physical spent shell casings
@@ -118,7 +137,42 @@ MAX_ACTIVE_TRACERS    = 16     # Pre-allocated pooled bullet tracer line nodes
 MAX_ACTIVE_FLASHES    = 8      # Pre-allocated pooled muzzle flash sphere nodes
 MAX_ACTIVE_FIREBALLS  = 6      # Pre-allocated pooled explosion fireball nodes
 
+# Character Physics
+CHARACTER_MASS        = 8.0    # Total puppet rigid body mass (kg) — heavier = stable vs prop impacts
+
+# World Boundaries
+KILL_FLOOR_Z          = -50.0  # Objects below this Z are destroyed/respawned
+ARENA_HALF_EXTENT     = 58.0   # Playable half-size matching the visible ground card
+ARENA_ESCAPE_LIMIT    = 80.0   # Hard teleport if something tunnels past the arena
+
+# Weapon Tuning
+RELOAD_TIME           = 0.50   # Fallback reload duration (s)
+MAX_AMMO_RESERVE      = 999    # Maximum reserve ammo per weapon
+IMPACT_FLASH_DURATION = 0.065  # Duration of prop impact flash (s)
+
+# Grenade Tuning
+GRENADE_FUSE_TIME     = 2.2    # Frag grenade fuse time (s)
+GRENADE_BOUNCE_DEBOUNCE = 0.12 # Min time between bounce sounds (s)
+GRENADE_CHAR_GRACE    = 0.30   # Time before a thrown grenade can hit the thrower
+
+# Ray masks (bit = 1 << collision group). Camera/aim ignore debris, holstered guns, casings.
+RAY_MASK_GROUND  = (1 << COLLISION_GROUP_GROUND) | (1 << COLLISION_GROUP_PROP)
+RAY_MASK_CAMERA  = (1 << COLLISION_GROUP_GROUND) | (1 << COLLISION_GROUP_PROP)
+RAY_MASK_COMBAT  = (1 << COLLISION_GROUP_GROUND) | (1 << COLLISION_GROUP_CHAR) | (1 << COLLISION_GROUP_PROP) | (1 << COLLISION_GROUP_GRENADE)
+RAY_MASK_AIM     = (1 << COLLISION_GROUP_GROUND) | (1 << COLLISION_GROUP_PROP) | (1 << COLLISION_GROUP_GRENADE)
+
+# Casing Tuning
+CASING_LIFESPAN       = 5.0    # Spent shell casing lifespan (s)
+CASING_REST_THRESHOLD = 0.50   # Linear velocity below which casing starts sleeping (m/s)
+CASING_REST_DELAY     = 0.25   # Time below threshold before kinematic freeze (s)
+
 # Bullet Physics Solver & Sub-stepping Configuration
-PHYSICS_SUBSTEPS      = 8      # Maximum internal simulation substeps per frame
+PHYSICS_SUBSTEPS      = 6      # Maximum internal simulation substeps per frame
 PHYSICS_FIXED_DT      = 1.0 / 120.0  # Internal 120 Hz deterministic physics tick (s)
 PHYSICS_MAX_DT        = 0.0333 # Maximum allowed external delta time clamp (s)
+
+# Continuous collision (fast grenades / sprint tunneling)
+CCD_MOTION_THRESHOLD  = 0.02
+CCD_SPHERE_RADIUS_CHAR = 0.18
+CCD_SPHERE_RADIUS_PROP = 0.12
+CCD_SPHERE_RADIUS_GRENADE = 0.09

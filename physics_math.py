@@ -1,7 +1,44 @@
 # physics_math.py
 # Advanced Mathematical & Physics Formulation Library for PuppetEngine
 import math, random
-from panda3d.core import Vec3, Point3
+from panda3d.core import Vec3
+
+
+def _is_bad_float(v):
+    """Check if a float is NaN or Inf."""
+    try:
+        return math.isnan(v) or math.isinf(v)
+    except TypeError:
+        return True
+
+
+def sanitize_float(v, fallback=0.0):
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return fallback
+    if math.isnan(v) or math.isinf(v):
+        return fallback
+    return v
+
+
+def is_bad_vec3(vec):
+    try:
+        return _is_bad_float(vec[0]) or _is_bad_float(vec[1]) or _is_bad_float(vec[2])
+    except (TypeError, IndexError):
+        return True
+
+
+def sanitize_vec3(vec, fallback=None):
+    if fallback is None:
+        fallback = Vec3(0, 0, 0)
+    try:
+        x = sanitize_float(vec[0])
+        y = sanitize_float(vec[1])
+        z = sanitize_float(vec[2])
+        return Vec3(x, y, z)
+    except (TypeError, IndexError):
+        return Vec3(fallback)
 
 
 def box_normalize_to_circle(lr, ud):
@@ -44,11 +81,19 @@ class SpringDamper1D:
         self.zeta  = float(zeta)
 
     def reset(self, pos=0.0, vel=0.0):
-        self.pos = float(pos)
-        self.vel = float(vel)
+        self.pos = sanitize_float(pos, 0.0)
+        self.vel = sanitize_float(vel, 0.0)
 
     def update(self, target_pos, dt):
         if dt <= 0.0:
+            return self.pos
+        if self.omega <= 0.0001:
+            return self.pos
+
+        target_pos = sanitize_float(target_pos, self.pos)
+        if _is_bad_float(self.pos) or _is_bad_float(self.vel):
+            self.pos = target_pos
+            self.vel = 0.0
             return self.pos
 
         # Clamp dt to prevent numerical overflow in extreme hiccups
@@ -92,6 +137,9 @@ class SpringDamper1D:
             x_t = c1 * exp_r1 + c2 * exp_r2
             v_t = c1 * r1 * exp_r1 + c2 * r2 * exp_r2
 
+        if _is_bad_float(x_t) or _is_bad_float(v_t):
+            self.vel = 0.0
+            return self.pos
         self.pos = target_pos + x_t
         self.vel = v_t
         return self.pos
@@ -115,6 +163,8 @@ class SpringDamper3D:
         self._out.set(pos[0], pos[1], pos[2])
 
     def update(self, target_pos, dt):
+        if is_bad_vec3(target_pos):
+            target_pos = self._out
         px = self.sx.update(target_pos[0], dt)
         py = self.sy.update(target_pos[1], dt)
         pz = self.sz.update(target_pos[2], dt)
@@ -147,7 +197,7 @@ class CameraTraumaSystem:
         self.trauma = min(1.0, self.trauma + amount)
 
     def update(self, dt):
-        self.time += dt
+        self.time = (self.time + dt) % 1000.0
         if self.trauma > 0.001:
             self.trauma = max(0.0, self.trauma - self.decay_rate * dt)
             shake = self.trauma * self.trauma
@@ -158,18 +208,7 @@ class CameraTraumaSystem:
         return Vec3(0, 0, 0)
 
 
-def cubic_hermite(p0, v0, p1, v1, t):
-    """
-    C1-continuous Cubic Hermite Spline for jerk-free physical parameter transitions.
-    """
-    t = max(0.0, min(1.0, t))
-    t2 = t * t
-    t3 = t2 * t
-    h00 = 2.0 * t3 - 3.0 * t2 + 1.0
-    h10 = t3 - 2.0 * t2 + t
-    h01 = -2.0 * t3 + 3.0 * t2
-    h11 = t3 - t2
-    return h00 * p0 + h10 * v0 + h01 * p1 + h11 * v1
+
 
 
 def calculate_centrifugal_bank_angle(planar_speed, angular_velocity_z, gravity=20.0, max_bank_deg=28.0):
@@ -234,7 +273,7 @@ def calculate_ground_suspension_force(ray_distance, rest_distance, vertical_velo
     """
     penetration = rest_distance - ray_distance
     force = k_spring * penetration - c_damper * vertical_velocity
-    return max(-200.0, min(600.0, force))
+    return max(0.0, min(600.0, force))
 
 
 def calculate_slope_slip_force(surface_normal, mass=6.0, gravity=-20.0, max_walkable_angle_deg=48.0):
@@ -271,10 +310,7 @@ def calculate_off_center_torque(hit_pos, body_pos, impulse_vec, max_lever_arm=0.
         r = r * (max_lever_arm / r_len)
 
     # Cross product: r x J scaled by realistic rotational coupling
-    tx = (r.y * impulse_vec.z - r.z * impulse_vec.y) * torque_coupling
-    ty = (r.z * impulse_vec.x - r.x * impulse_vec.z) * torque_coupling
-    tz = (r.x * impulse_vec.y - r.y * impulse_vec.x) * torque_coupling
-    torque = Vec3(tx, ty, tz)
+    torque = r.cross(impulse_vec) * torque_coupling
 
     t_mag = torque.length()
     if t_mag > max_torque_impulse and t_mag > 0.001:
@@ -327,9 +363,9 @@ def clamp_kinetic_energy(velocity, angular_velocity, mass=6.0, max_energy=2800.0
     E_k = 0.5 * m * v^2
     """
     # Guard against NaN/Inf glitches
-    if math.isnan(velocity.x) or math.isnan(velocity.y) or math.isnan(velocity.z):
+    if _is_bad_float(velocity.x) or _is_bad_float(velocity.y) or _is_bad_float(velocity.z):
         velocity = Vec3(0, 0, 0)
-    if math.isnan(angular_velocity.x) or math.isnan(angular_velocity.y) or math.isnan(angular_velocity.z):
+    if _is_bad_float(angular_velocity.x) or _is_bad_float(angular_velocity.y) or _is_bad_float(angular_velocity.z):
         angular_velocity = Vec3(0, 0, 0)
 
     v_sq = velocity.lengthSquared()
@@ -359,7 +395,6 @@ class SquashStretchSystem:
     """
     def __init__(self, omega=24.0, zeta=0.68):
         self.spring = SpringDamper1D(1.0, omega=omega, zeta=zeta)
-        self.target_sz = 1.0
 
     def trigger_jump_stretch(self, factor=1.24):
         self.spring.reset(pos=factor, vel=4.5)
@@ -483,7 +518,7 @@ def solve_two_bone_ik_3d(shoulder, target, l1, l2, pole_vec):
     # Project pole vector onto the plane perpendicular to aim_dir
     proj = pole_vec - aim_dir * pole_vec.dot(aim_dir)
     if proj.lengthSquared() < 0.0001:
-        proj = Vec3(0, 0, -1) - aim_dir * aim_dir.z
+        proj = Vec3(0, 0, -1) + aim_dir * aim_dir.z
         if proj.lengthSquared() < 0.0001:
             proj = Vec3(1, 0, 0)
     bend_dir = proj.normalized()
@@ -505,6 +540,9 @@ def calculate_ricochet_reflection(incident_dir, surface_normal, spread=0.15):
         refl.x += (random.random() * 2.0 - 1.0) * spread
         refl.y += (random.random() * 2.0 - 1.0) * spread
         refl.z += (random.random() * 2.0 - 1.0) * spread
+        # Ensure reflection stays on the correct side of the surface
+        if refl.dot(n) < 0.0:
+            refl = refl - n * (2.0 * refl.dot(n))
     return refl.normalized()
 
 
@@ -579,44 +617,34 @@ def calculate_ballistica_arm_swing(roll_amt, run_gas, is_female=False):
     return (l_pitch, l_roll, l_elbow), (r_pitch, r_roll, r_elbow)
 
 
-def calculate_ballistica_punch_momentum(angular_vel, linear_vel, prev_ang_d, prev_ang_m, prev_lin_d, prev_lin_m):
+def calculate_ballistica_punch_momentum(angular_vel, linear_vel, prev_ang_d, prev_ang_m, prev_lin_d, prev_lin_m, dt=1.0/60.0):
     """
     Integrates Ballistica's angular and linear punch momentum accumulators (spaz_node.cc:2060-2086).
     Builds up momentum during high-speed rotation and forward sprinting to augment punch impact.
+    Frame-rate independent via dt-scaled decay.
     Returns: (ang_d, ang_m, lin_d, lin_m)
     """
+    # Scale factors for frame-rate independence (base rate ~60 Hz)
+    rate_scale = dt * 60.0
     abs_a_vel = min(25.0, abs(angular_vel))
-    ang_d = prev_ang_d + abs_a_vel * 0.0004
-    ang_d *= 0.965
+    ang_d = prev_ang_d + abs_a_vel * 0.0004 * rate_scale
+    ang_d *= math.pow(0.965, rate_scale)
     ang_m = prev_ang_m + ang_d
-    ang_m *= 0.92
+    ang_m *= math.pow(0.92, rate_scale)
     if abs_a_vel < 5.0:
-        ang_m *= 0.8 + 0.2 * (abs_a_vel / 5.0)
+        ang_m *= math.pow(0.8 + 0.2 * (abs_a_vel / 5.0), rate_scale)
 
-    lin_d = prev_lin_d + linear_vel * 0.004
-    lin_d *= 0.95
+    lin_d = prev_lin_d + linear_vel * 0.004 * rate_scale
+    lin_d *= math.pow(0.95, rate_scale)
     lin_m = prev_lin_m + lin_d
-    lin_m *= 0.96
+    lin_m *= math.pow(0.96, rate_scale)
     if linear_vel < 5.0:
-        lin_m *= 0.9 + 0.1 * (linear_vel / 5.0)
+        lin_m *= math.pow(0.9 + 0.1 * (linear_vel / 5.0), rate_scale)
 
     return ang_d, ang_m, lin_d, lin_m
 
 
-def calculate_ballistica_airborne_flail(anim_time):
-    """
-    Computes Ballistica's counter-rotating circular arm and leg flail when airborne with zero balance (spaz_node.cc:2838-2859).
-    """
-    wave_amt = anim_time * 11.0
-    v1 = math.sin(wave_amt) * 30.0
-    v2 = math.cos(wave_amt) * 26.0
 
-    l_arm = (0.0, -55.0 + v1, -25.0 + v2 * 0.4)
-    l_elbow = (0.0, -35.0 - v2 * 0.5, 0.0)
-    r_arm = (0.0, -55.0 - v1, 25.0 - v2 * 0.4)
-    r_elbow = (0.0, -35.0 + v2 * 0.5, 0.0)
-
-    return l_arm, l_elbow, r_arm, r_elbow
 
 
 def calculate_ballistica_arm_swing_anchors(roll_amt, run_gas, is_female=False):
@@ -810,8 +838,8 @@ def calculate_ballistica_celebration_anchors(anim_time, celebrating_left, celebr
     Returns:
         (l_xyz or None, r_xyz or None, stiffness, damping)
     """
-    v1 = math.sin(anim_time * 0.04) * 0.1
-    v2 = math.cos(anim_time * 0.03) * 0.1
+    v1 = math.sin(anim_time * 40.0) * 0.1
+    v2 = math.cos(anim_time * 30.0) * 0.1
 
     l_xyz = ( 0.40 + v2, 0.50, 0.20 + v1) if celebrating_left  else None
     r_xyz = (-0.40 - v2, 0.50, 0.20 + v1) if celebrating_right else None
@@ -858,7 +886,7 @@ def calculate_ballistica_steered_movement_vector(
     # Higher run_gas and higher speed preserve current heading more strongly
     smoothing = 0.975 * (0.90 + 0.10 * run_gas)
     if current_speed < 2.0:
-        smoothing *= (current_speed / 2.0)
+        smoothing *= max(0.0, current_speed) / 2.0
 
     # Frame-rate independent adaptation (base ~120hz in Ballistica)
     smooth_factor = math.pow(smoothing, dt * 120.0)
@@ -977,10 +1005,10 @@ def calculate_ballistica_throw_physics(
 
     # Ballistica forces: 50.0 forward, 80.0 upward
     if is_bomb_reversed:
-        launch_vel = fwd_vec * (-throw_power * 3.5) + (0, 0, throw_power * 5.0)
+        launch_vel = fwd_vec * (-throw_power * 3.5) + Vec3(0, 0, throw_power * 5.0)
         kickback = fwd_vec * (throw_power * 0.8)
     else:
-        launch_vel = fwd_vec * (throw_power * 14.0) + (0, 0, throw_power * 6.5)
+        launch_vel = fwd_vec * (throw_power * 14.0) + Vec3(0, 0, throw_power * 6.5)
         # Kickback impulse on torso (spaz_node.cc:3829, 3844-3846)
         kickback = -fwd_vec * (throw_power * 1.8)
 

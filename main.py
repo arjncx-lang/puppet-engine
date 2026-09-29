@@ -15,21 +15,23 @@
 #   TAB                : Toggle Mouse Cursor Lock
 #   ESC                : Quit
 import sys, math, random, pathlib
+from collections import deque
 from direct.showbase.ShowBase import ShowBase
 from panda3d.core import (Vec3, Vec4, Point3, Filename, DirectionalLight, AmbientLight,
                            PointLight, CardMaker, LineSegs, AntialiasAttrib,
                            loadPrcFileData, TextNode, KeyboardButton,
                            WindowProperties, MouseButton, BitMask32)
-from panda3d.bullet import BulletWorld, BulletPlaneShape, BulletRigidBodyNode
+from panda3d.bullet import BulletWorld, BulletPlaneShape, BulletRigidBodyNode, BulletBoxShape
 from direct.gui.OnscreenText import OnscreenText
 
 from physics_constants import *
 from physics_math import (SpringDamper1D, SpringDamper3D, CameraTraumaSystem,
                           calculate_off_center_torque, HitStopManager,
-                          calculate_ricochet_reflection, calculate_radial_explosion_impulse)
+                          calculate_ricochet_reflection, calculate_radial_explosion_impulse,
+                          is_bad_vec3, sanitize_vec3)
 from character import PuppetCharacter, box_normalize_to_circle
 from props import (InteractiveCrate, BowlingPin, GunWeapon, SpentCasing,
-                   ThrowableFragGrenade, ExplosiveBarrel)
+                   ThrowableFragGrenade, ExplosiveBarrel, GrenadePickup)
 
 loadPrcFileData("", "window-title PuppetEngine - Pure Python TPS & Physics Sandbox")
 loadPrcFileData("", "win-size 1280 720")
@@ -151,7 +153,7 @@ class PooledSpark:
             return False
 
         # Gravity and bounce
-        self.vel.z -= 28.0 * dt
+        self.vel.z += GRAVITY * 1.4 * dt
         new_pos = self.pos + self.vel * dt
         if new_pos.z < 0.01:
             new_pos.z = 0.01
@@ -237,37 +239,39 @@ class VFXManager:
         self.sphere_proto = loader.loadModel("models/misc/sphere") if loader else None
 
         self.vfx_root = render.attachNewNode("vfx_root")
+        self.vfx_root.setShaderOff()
+        self.vfx_root.setLightOff()
 
         # Spark Pool
         self.sparks = [PooledSpark(self.vfx_root, self.unit_spark_geom) for _ in range(MAX_ACTIVE_SPARKS)]
         self.free_sparks = list(self.sparks)
-        self.active_sparks = []
+        self.active_sparks = deque()
 
         # Dust Pool
         self.dust = [PooledDustPuff(self.vfx_root, self.sphere_proto) for _ in range(MAX_ACTIVE_DUST)] if self.sphere_proto else []
         self.free_dust = list(self.dust)
-        self.active_dust = []
+        self.active_dust = deque()
 
         # Tracer Pool
         self.tracers = [PooledBulletTracer(self.vfx_root, self.unit_tracer_geom) for _ in range(MAX_ACTIVE_TRACERS)]
         self.free_tracers = list(self.tracers)
-        self.active_tracers = []
+        self.active_tracers = deque()
 
         # Muzzle Flash Pool
         self.flashes = [PooledMuzzleFlash(self.vfx_root, self.sphere_proto) for _ in range(MAX_ACTIVE_FLASHES)] if self.sphere_proto else []
         self.free_flashes = list(self.flashes)
-        self.active_flashes = []
+        self.active_flashes = deque()
 
         # Fireball Pool
         self.fireballs = [PooledExplosionFireball(self.vfx_root, self.sphere_proto) for _ in range(MAX_ACTIVE_FIREBALLS)] if self.sphere_proto else []
         self.free_fireballs = list(self.fireballs)
-        self.active_fireballs = []
+        self.active_fireballs = deque()
 
     def spawn_spark(self, pos, vel, life=0.25):
         if self.free_sparks:
             s = self.free_sparks.pop()
         elif self.active_sparks:
-            s = self.active_sparks.pop(0)
+            s = self.active_sparks.popleft()
         else:
             return
         s.spawn(pos, vel, life)
@@ -279,7 +283,7 @@ class VFXManager:
         if self.free_dust:
             d = self.free_dust.pop()
         elif self.active_dust:
-            d = self.active_dust.pop(0)
+            d = self.active_dust.popleft()
         else:
             return
         d.spawn(pos)
@@ -289,7 +293,7 @@ class VFXManager:
         if self.free_tracers:
             t = self.free_tracers.pop()
         elif self.active_tracers:
-            t = self.active_tracers.pop(0)
+            t = self.active_tracers.popleft()
         else:
             return
         t.spawn(p_from, p_to)
@@ -301,7 +305,7 @@ class VFXManager:
         if self.free_flashes:
             f = self.free_flashes.pop()
         elif self.active_flashes:
-            f = self.active_flashes.pop(0)
+            f = self.active_flashes.popleft()
         else:
             return
         f.spawn(pos)
@@ -313,57 +317,52 @@ class VFXManager:
         if self.free_fireballs:
             fb = self.free_fireballs.pop()
         elif self.active_fireballs:
-            fb = self.active_fireballs.pop(0)
+            fb = self.active_fireballs.popleft()
         else:
             return
         fb.spawn(pos, radius)
         self.active_fireballs.append(fb)
 
     def update(self, dt):
-        if self.active_sparks:
-            alive = []
-            for s in self.active_sparks:
-                if s.update(dt):
-                    alive.append(s)
+        """Update all active VFX pools."""
+        for pool_name in ('sparks', 'dust', 'tracers', 'flashes', 'fireballs'):
+            active = getattr(self, f'active_{pool_name}')
+            free = getattr(self, f'free_{pool_name}')
+            kept = deque()
+            for item in active:
+                if item.update(dt):
+                    kept.append(item)
                 else:
-                    self.free_sparks.append(s)
-            self.active_sparks = alive
+                    free.append(item)
+            active.clear()
+            active.extend(kept)
 
-        if self.active_dust:
-            alive = []
-            for d in self.active_dust:
-                if d.update(dt):
-                    alive.append(d)
-                else:
-                    self.free_dust.append(d)
-            self.active_dust = alive
+    def destroy(self):
+        if getattr(self, "vfx_root", None) and not self.vfx_root.isEmpty():
+            self.vfx_root.removeNode()
 
-        if self.active_tracers:
-            alive = []
-            for t in self.active_tracers:
-                if t.update(dt):
-                    alive.append(t)
-                else:
-                    self.free_tracers.append(t)
-            self.active_tracers = alive
 
-        if self.active_flashes:
-            alive = []
-            for f in self.active_flashes:
-                if f.update(dt):
-                    alive.append(f)
-                else:
-                    self.free_flashes.append(f)
-            self.active_flashes = alive
+class SoundBank:
+    """Multiple voices per clip so full-auto fire does not cut itself off."""
+    def __init__(self, loader, path, voices=SFX_VOICE_COUNT):
+        self.voices = []
+        for _ in range(max(1, voices)):
+            snd = loader.loadSfx(path)
+            if snd:
+                self.voices.append(snd)
+        self.idx = 0
 
-        if self.active_fireballs:
-            alive = []
-            for fb in self.active_fireballs:
-                if fb.update(dt):
-                    alive.append(fb)
-                else:
-                    self.free_fireballs.append(fb)
-            self.active_fireballs = alive
+    def play(self, rate=1.0, volume=1.0):
+        if not self.voices:
+            return
+        snd = self.voices[self.idx]
+        self.idx = (self.idx + 1) % len(self.voices)
+        try:
+            snd.setPlayRate(rate)
+            snd.setVolume(max(0.0, min(1.0, volume)))
+        except Exception:
+            pass
+        snd.play()
 
 
 class DynamicFlashLight:
@@ -382,7 +381,9 @@ class DynamicFlashLight:
         self.intensity = 0.0
         self.base_color = Vec4(1.0, 0.75, 0.3, 1)
 
-    def trigger(self, pos, color=Vec4(1.0, 0.8, 0.35, 1), intensity=1.0):
+    def trigger(self, pos, color=None, intensity=1.0):
+        if color is None:
+            color = Vec4(1.0, 0.8, 0.35, 1)
         self.np.setPos(pos)
         self.base_color = color
         self.intensity = intensity
@@ -431,6 +432,20 @@ class PuppetEngine(ShowBase):
         self.bullet.setGroupCollisionFlag(COLLISION_GROUP_PROP, COLLISION_GROUP_WEAPON, True)
         self.bullet.setGroupCollisionFlag(COLLISION_GROUP_PROP, COLLISION_GROUP_GRENADE, True)
         self.bullet.setGroupCollisionFlag(COLLISION_GROUP_PROP, COLLISION_GROUP_HELD, True)
+        self.bullet.setGroupCollisionFlag(COLLISION_GROUP_PROP, COLLISION_GROUP_DEBRIS, True)
+
+        self.bullet.setGroupCollisionFlag(COLLISION_GROUP_WEAPON, COLLISION_GROUP_WEAPON, True)
+        self.bullet.setGroupCollisionFlag(COLLISION_GROUP_WEAPON, COLLISION_GROUP_GRENADE, True)
+        self.bullet.setGroupCollisionFlag(COLLISION_GROUP_WEAPON, COLLISION_GROUP_HELD, True)
+        self.bullet.setGroupCollisionFlag(COLLISION_GROUP_WEAPON, COLLISION_GROUP_DEBRIS, False)
+
+        self.bullet.setGroupCollisionFlag(COLLISION_GROUP_GRENADE, COLLISION_GROUP_GRENADE, True)
+        self.bullet.setGroupCollisionFlag(COLLISION_GROUP_GRENADE, COLLISION_GROUP_HELD, True)
+        self.bullet.setGroupCollisionFlag(COLLISION_GROUP_GRENADE, COLLISION_GROUP_DEBRIS, False)
+
+        self.bullet.setGroupCollisionFlag(COLLISION_GROUP_HELD, COLLISION_GROUP_HELD, False)
+        self.bullet.setGroupCollisionFlag(COLLISION_GROUP_HELD, COLLISION_GROUP_DEBRIS, False)
+        self.bullet.setGroupCollisionFlag(COLLISION_GROUP_DEBRIS, COLLISION_GROUP_DEBRIS, False)
 
         self._make_ground()
         self._make_lights()
@@ -441,16 +456,21 @@ class PuppetEngine(ShowBase):
             "punch_whoosh", "punch_hit", "jump", "throw", "stun",
             "pistol_shot", "rifle_shot", "shotgun_shot", "reload", "gun_pickup",
             "ricochet1", "ricochet2", "ricochet3", "grenade", "grenade-bounce",
-            "large-explosion", "large-explosion2"
+            "large-explosion", "large-explosion2", "gun_shot", "laser_pew"
         )
+        overlap_sounds = {
+            "pistol_shot", "rifle_shot", "shotgun_shot", "ricochet1", "ricochet2",
+            "ricochet3", "punch_hit", "large-explosion", "large-explosion2", "grenade"
+        }
         for sfx_name in sound_names:
             for ext in (".wav", ".ogg"):
                 p = (sfx_dir / f"{sfx_name}{ext}").resolve()
                 if p.exists():
                     fn = Filename.fromOsSpecific(str(p))
-                    snd = self.loader.loadSfx(fn)
-                    if snd:
-                        self.sounds[sfx_name] = snd
+                    voices = SFX_VOICE_COUNT if sfx_name in overlap_sounds else 2
+                    bank = SoundBank(self.loader, fn, voices=voices)
+                    if bank.voices:
+                        self.sounds[sfx_name] = bank
                         break
 
         # High-performance zero-allocation particle and VFX manager
@@ -465,10 +485,16 @@ class PuppetEngine(ShowBase):
         self.puppet.set_grenade_callback(self._spawn_grenade)
 
         self.props = []
+        self._props_dirty = True
         self._spawn_props()
+        self._node_to_prop = {}
+        self._rebuild_prop_lookup()
 
-        self.casings    = []
+        self.casings    = deque()
         self.grenades   = []
+        self.paused     = False
+        self._gamepad   = None
+        self._init_gamepad()
 
         cm = CardMaker("shadow")
         cm.setFrame(-0.35, 0.35, -0.35, 0.35)
@@ -488,6 +514,8 @@ class PuppetEngine(ShowBase):
         self.shoulder_x       = 0.0
         self.mouse_locked     = True
         self.current_3d_target = Point3(0, 10, 1)
+        self._prev_prompt_text = ""
+        self._prev_hud_text = ""
 
         # Exact 2nd-order camera spring-damper stabilizers & Non-linear Trauma Shake
         self.cam_pos_spring  = SpringDamper3D((0.0, 0.0, 0.0), omega=SPRING_OMEGA_CAM, zeta=SPRING_ZETA_CAM)
@@ -518,15 +546,28 @@ class PuppetEngine(ShowBase):
             text="[UNARMED] (PUNCH)", pos=(0.90, -0.86), scale=0.048, fg=(1, 1, 1, 0.95),
             shadow=(0, 0, 0, 0.8), align=TextNode.ARight, mayChange=True)
 
+        self.hud_hp = OnscreenText(
+            text="HP 100", pos=(-0.90, -0.86), scale=0.048, fg=(0.55, 1.0, 0.55, 0.95),
+            shadow=(0, 0, 0, 0.8), align=TextNode.ALeft, mayChange=True)
+
         self.hud_slots = OnscreenText(
-            text="[1] Pistol  |  [2] Assault Rifle  |  [3] Scatter Shotgun",
-            pos=(0, -0.88), scale=0.036, fg=(0.7, 0.85, 1.0, 0.90),
+            text="[1] Pistol  |  [2] Assault Rifle  |  [3] Scatter Shotgun  |  [Q] Drop",
+            pos=(0, -0.88), scale=0.034, fg=(0.7, 0.85, 1.0, 0.90),
             align=TextNode.ACenter, mayChange=True)
 
         OnscreenText(
-            text="Mouse: Look | LMB: Shoot/Punch | G: Frag Grenade | Wheel / +/-: Switch Gun | V: Zoom | R: Reload",
-            pos=(0, -0.95), scale=0.034, fg=(0.9, 0.9, 0.9, 0.85),
+            text="Mouse: Look | LMB: Shoot/Punch | G: Frag | Q: Drop Gun | Space: Jump/Kick | P: Pause | Wheel: Switch | V: Zoom | R: Reload",
+            pos=(0, -0.95), scale=0.030, fg=(0.9, 0.9, 0.9, 0.85),
             align=TextNode.ACenter, mayChange=False)
+
+        self.pause_text = OnscreenText(
+            text="PAUSED  [P]", pos=(0, 0.08), scale=0.08, fg=(1.0, 0.92, 0.35, 1),
+            shadow=(0, 0, 0, 0.85), align=TextNode.ACenter, mayChange=True)
+        self.pause_text.hide()
+
+        self._prev_prompt_text = ""
+        self._prev_hud_text = ""
+        self._prev_hp_text = ""
 
         self.taskMgr.add(self._update, "update")
 
@@ -537,22 +578,34 @@ class PuppetEngine(ShowBase):
         if hasattr(self.win, "requestProperties"):
             self.win.requestProperties(props)
 
-    def play_sfx(self, name):
-        if name in self.sounds:
-            snd = self.sounds[name]
-            snd.setPlayRate(random.uniform(0.96, 1.04))
-            snd.play()
+    def play_sfx(self, name, pos=None):
+        if name not in self.sounds:
+            if name == "pistol_shot" and "gun_shot" in self.sounds:
+                name = "gun_shot"
+            else:
+                return
+        volume = 1.0
+        if pos is not None and not is_bad_vec3(pos):
+            try:
+                listener = self.puppet.get_torso_pos() if hasattr(self, "puppet") else Point3(0, 0, 0)
+                dist = (sanitize_vec3(pos) - listener).length()
+                volume = max(0.08, min(1.0, 1.0 / (1.0 + dist * SFX_ATTENUATION)))
+            except Exception:
+                volume = 1.0
+        self.sounds[name].play(rate=random.uniform(0.96, 1.04), volume=volume)
 
     def spawn_dust(self, pos):
         self.vfx.spawn_dust(pos)
 
     def _cycle_camera_zoom(self):
+        if self.paused:
+            return
         self.cam_zoom_index = (self.cam_zoom_index + 1) % len(self.cam_zoom_presets)
         self.cam_target_dist = self.cam_zoom_presets[self.cam_zoom_index]
 
     def _eject_casing(self, muzzle_pos, fwd, is_shotgun):
         while len(self.casings) >= MAX_ACTIVE_CASINGS:
-            oldest = self.casings.pop(0)
+            oldest = self.casings.popleft()
             oldest.destroy()
         rgt = Vec3(fwd.y, -fwd.x, 0)
         up  = Vec3(0, 0, 1)
@@ -566,7 +619,7 @@ class PuppetEngine(ShowBase):
             bullet_dir = Vec3(0, 1, 0)
         else:
             bullet_dir = bullet_diff.normalized()
-        p_to = Point3(p_from + bullet_dir * 90.0)
+        p_to = Point3(p_from + bullet_dir * 100.0)
 
         self.vfx.spawn_flash(p_from)
 
@@ -575,7 +628,7 @@ class PuppetEngine(ShowBase):
             t_amt = 0.10 if active_gun.weapon_type == "pistol" else (0.14 if active_gun.weapon_type == "rifle" else 0.35)
             self.trauma_system.add_trauma(t_amt)
 
-        result = self.bullet.rayTestClosest(p_from, p_to)
+        result = self.bullet.rayTestClosest(p_from, p_to, BitMask32(RAY_MASK_COMBAT))
         if result.hasHit():
             hit_node = result.getNode()
             if hit_node == self.puppet.physics_body:
@@ -599,19 +652,18 @@ class PuppetEngine(ShowBase):
             if random.random() < 0.40:
                 ric_keys = [k for k in ("ricochet1", "ricochet2", "ricochet3") if k in self.sounds]
                 if ric_keys:
-                    self.play_sfx(random.choice(ric_keys))
+                    self.play_sfx(random.choice(ric_keys), hit_pos)
 
             hit_prop_matched = False
-            for prop in self.props:
-                if getattr(prop, "node", None) == hit_node:
-                    impulse = bullet_dir * bullet_force + Vec3(0, 0, 4.5)
-                    prop.apply_impulse(impulse, hit_pos)
-                    if hasattr(prop, "take_damage"):
-                        prop.take_damage(bullet_force * 0.65, hit_pos)
-                    self.play_sfx("punch_hit")
-                    self.hit_stop.trigger(0.038)
-                    hit_prop_matched = True
-                    break
+            prop = self._node_to_prop.get(hit_node)
+            if prop:
+                impulse = bullet_dir * bullet_force + Vec3(0, 0, 4.5)
+                prop.apply_impulse(impulse, hit_pos)
+                if hasattr(prop, "take_damage"):
+                    prop.take_damage(bullet_force * 0.65, hit_pos)
+                self.play_sfx("punch_hit", hit_pos)
+                self.hit_stop.trigger(0.038)
+                hit_prop_matched = True
 
             if not hit_prop_matched and isinstance(hit_node, BulletRigidBodyNode) and hit_node.getMass() > 0:
                 impulse = bullet_dir * bullet_force + Vec3(0, 0, 4.5)
@@ -623,7 +675,7 @@ class PuppetEngine(ShowBase):
                 ang_v = hit_node.getAngularVelocity()
                 if ang_v.lengthSquared() > MAX_ANGULAR_VELOCITY * MAX_ANGULAR_VELOCITY:
                     hit_node.setAngularVelocity(ang_v.normalized() * MAX_ANGULAR_VELOCITY)
-                self.play_sfx("punch_hit")
+                self.play_sfx("punch_hit", hit_pos)
                 self.hit_stop.trigger(0.038)
         else:
             self.vfx.spawn_tracer(p_from, p_to)
@@ -636,9 +688,9 @@ class PuppetEngine(ShowBase):
         """
         sfx_candidates = [k for k in ("large-explosion", "large-explosion2", "grenade") if k in self.sounds]
         if sfx_candidates:
-            self.play_sfx(random.choice(sfx_candidates))
+            self.play_sfx(random.choice(sfx_candidates), blast_pos)
         else:
-            self.play_sfx("punch_hit")
+            self.play_sfx("punch_hit", blast_pos)
 
         self.trauma_system.add_trauma(trauma)
         self.hit_stop.trigger(0.065)
@@ -658,19 +710,27 @@ class PuppetEngine(ShowBase):
 
         # Radial impulse on props
         for prop in list(self.props):
-            if prop == source_obj or getattr(prop, "is_held", False) or getattr(prop, "has_exploded", False):
+            if prop == source_obj or getattr(prop, "has_exploded", False):
                 continue
             if hasattr(prop, "np") and prop.np.isEmpty():
                 continue
             prop_pos = prop.get_pos()
             impulse, ratio, is_in = calculate_radial_explosion_impulse(blast_pos, prop_pos, max_force, radius, upward_lift=7.0)
-            if is_in:
-                prop.apply_impulse(impulse, blast_pos)
+            if not is_in:
+                continue
+            if getattr(prop, "is_held", False):
+                # Held barrels still cook; don't yeet them out of the hands with impulse
                 if hasattr(prop, "take_damage"):
                     prop.take_damage(40.0 * ratio, blast_pos)
+                continue
+            prop.apply_impulse(impulse, blast_pos)
+            if hasattr(prop, "take_damage"):
+                prop.take_damage(40.0 * ratio, blast_pos)
 
         # Purge exploded props immediately so subsequent detonations in the same frame don't encounter them
         self.props = [p for p in self.props if not getattr(p, "has_exploded", False)]
+        self._props_dirty = True
+        self._rebuild_prop_lookup()
 
         # Radial impulse and balance decay on puppet character
         puppet_pos = self.puppet.get_torso_pos()
@@ -679,6 +739,10 @@ class PuppetEngine(ShowBase):
             self.puppet.take_blast_impact(p_impulse, p_ratio)
 
     def _spawn_grenade(self, spawn_pos, throw_vel):
+        while len(self.grenades) >= MAX_ACTIVE_GRENADES:
+            oldest = self.grenades.pop(0)
+            if hasattr(oldest, "destroy"):
+                oldest.destroy()
         grenade = ThrowableFragGrenade(
             self.bullet, self.render, self.loader, spawn_pos, throw_vel,
             sfx_callback=self.play_sfx,
@@ -687,6 +751,8 @@ class PuppetEngine(ShowBase):
         self.grenades.append(grenade)
 
     def _do_throw_grenade(self):
+        if self.paused:
+            return
         self.puppet.trigger_grenade_throw(self.current_3d_target)
 
     def _make_ground(self):
@@ -714,6 +780,8 @@ class PuppetEngine(ShowBase):
             ls.moveTo(-60, i, 0.003); ls.drawTo(60, i, 0.003)
         self.render.attachNewNode(ls.create())
 
+
+
     def _make_lights(self):
         d = DirectionalLight("sun")
         d.setColor(Vec4(1.0, 0.96, 0.88, 1))
@@ -726,6 +794,16 @@ class PuppetEngine(ShowBase):
         self.render.setLight(self.render.attachNewNode(a))
 
         self.flash_light = DynamicFlashLight(self.render)
+
+    def _rebuild_prop_lookup(self):
+        """Rebuild the node-to-prop dictionary for O(1) hit detection."""
+        if not getattr(self, "_props_dirty", True):
+            return
+        self._node_to_prop = {}
+        for p in self.props:
+            if hasattr(p, 'node') and p.node:
+                self._node_to_prop[p.node] = p
+        self._props_dirty = False
 
     def _spawn_props(self):
         crate_pos = [
@@ -764,49 +842,127 @@ class PuppetEngine(ShowBase):
             barrel.set_callbacks(self.trigger_explosion, self.play_sfx)
             self.props.append(barrel)
 
+        for g_pos in ((-4.2, 1.2, 0.2), (4.2, 1.2, 0.2), (0.0, -5.5, 0.2)):
+            self.props.append(GrenadePickup(self.bullet, self.render, self.loader, g_pos, GRENADE_PICKUP_COUNT))
+        self._props_dirty = True
+
     def _bind_actions(self):
         for pk in ("mouse1", "f", "F", "j", "J"): self.accept(pk, self._do_primary_click)
         for ek in ("mouse3", "e", "E"): self.accept(ek, self._do_pickup)
-        for rk in ("r", "R"): self.accept(rk, self.puppet.trigger_reload)
+        for rk in ("r", "R"): self.accept(rk, lambda: (self.paused or self.puppet.trigger_reload()))
         for gk in ("g", "G"): self.accept(gk, self._do_throw_grenade)
 
         # Mouse Scroll & +/- Weapon Switching
-        self.accept("wheel_up",   lambda: self.puppet.cycle_weapon(1))
-        self.accept("wheel_down", lambda: self.puppet.cycle_weapon(-1))
-        self.accept("+",          lambda: self.puppet.cycle_weapon(1))
-        self.accept("=",          lambda: self.puppet.cycle_weapon(1))
-        self.accept("-",          lambda: self.puppet.cycle_weapon(-1))
-        self.accept("_",          lambda: self.puppet.cycle_weapon(-1))
+        self.accept("wheel_up",   lambda: (self.paused or self.puppet.cycle_weapon(1)))
+        self.accept("wheel_down", lambda: (self.paused or self.puppet.cycle_weapon(-1)))
+        self.accept("+",          lambda: (self.paused or self.puppet.cycle_weapon(1)))
+        self.accept("=",          lambda: (self.paused or self.puppet.cycle_weapon(1)))
+        self.accept("-",          lambda: (self.paused or self.puppet.cycle_weapon(-1)))
+        self.accept("_",          lambda: (self.paused or self.puppet.cycle_weapon(-1)))
 
         # Direct Weapon Keys
-        self.accept("1", lambda: self.puppet.switch_weapon_slot(1))
-        self.accept("2", lambda: self.puppet.switch_weapon_slot(2))
-        self.accept("3", lambda: self.puppet.switch_weapon_slot(3))
+        self.accept("1", lambda: (self.paused or self.puppet.switch_weapon_slot(1)))
+        self.accept("2", lambda: (self.paused or self.puppet.switch_weapon_slot(2)))
+        self.accept("3", lambda: (self.paused or self.puppet.switch_weapon_slot(3)))
 
         # V Key: 3-Stage Camera Zoom Toggle
         for vk in ("v", "V"): self.accept(vk, self._cycle_camera_zoom)
 
-        for kk in ("k", "K"): self.accept(kk, lambda: self.puppet.trigger_knockout(1.5))
         for hk in ("h", "H"): self.accept(hk, self._toggle_ice)
-        for ck in ("c", "C"): self.accept(ck, lambda: self.puppet.trigger_celebration(duration=2.0, side="both"))
+        for qk in ("q", "Q"): self.accept(qk, lambda: (self.paused or self.puppet.drop_active_weapon()))
+        for pk in ("p", "P"): self.accept(pk, self._toggle_pause)
 
         self.accept("tab", lambda: self._set_mouse_lock(not self.mouse_locked))
-        self.accept("escape", sys.exit)
+        self.accept("escape", self._shutdown)
+
+    def _toggle_pause(self):
+        self.paused = not self.paused
+        if self.paused:
+            self.pause_text.show()
+        else:
+            self.pause_text.hide()
+
+    def _init_gamepad(self):
+        self._gamepad = None
+        try:
+            from panda3d.core import InputDevice
+            mgr = getattr(self, "devices", None)
+            if mgr is None:
+                return
+            pads = mgr.getDevices(InputDevice.DeviceClass.gamepad)
+            if pads:
+                self._gamepad = pads[0]
+                try:
+                    self.attachInputDevice(self._gamepad, prefix="gamepad")
+                except Exception:
+                    pass
+        except Exception:
+            self._gamepad = None
+
+    def _poll_gamepad(self):
+        """Returns (mx, my, jump, sprint, shoot_held) extras from the first gamepad, or zeros."""
+        mx = my = 0.0
+        jump = sprint = shoot = False
+        pad = self._gamepad
+        if pad is None:
+            return mx, my, jump, sprint, shoot
+        try:
+            from panda3d.core import InputDevice
+            lx = pad.findAxis(InputDevice.Axis.left_x).value
+            ly = pad.findAxis(InputDevice.Axis.left_y).value
+            dead = 0.22
+            if abs(lx) > dead: mx = max(-1.0, min(1.0, lx))
+            if abs(ly) > dead: my = max(-1.0, min(1.0, ly))
+            # Panda3D left stick Y is often inverted vs WASD
+            my = -my
+            rx = pad.findAxis(InputDevice.Axis.right_x).value
+            ry = pad.findAxis(InputDevice.Axis.right_y).value
+            if abs(rx) > dead or abs(ry) > dead:
+                self.cam_yaw -= rx * CAM_SENSITIVITY * 14.0
+                self.cam_pitch = max(-55.0, min(80.0, self.cam_pitch + ry * CAM_SENSITIVITY * 14.0))
+            jump = bool(pad.findButton("face_a").pressed)
+            sprint = bool(pad.findButton("lshoulder").pressed or pad.findButton("lstick").pressed)
+            trigger = pad.findAxis(InputDevice.Axis.right_trigger).value
+            shoot = trigger > 0.4 or bool(pad.findButton("rshoulder").pressed)
+        except Exception:
+            return 0.0, 0.0, False, False, False
+        return mx, my, jump, sprint, shoot
+
+    def _shutdown(self):
+        """Clean shutdown: remove physics bodies and close window."""
+        try:
+            self.taskMgr.remove("update")
+        except Exception:
+            pass
+        if hasattr(self, 'puppet') and self.puppet:
+            self.puppet.destroy()
+        for p in list(getattr(self, "props", [])):
+            if hasattr(p, 'destroy'):
+                p.destroy()
+        for c in list(getattr(self, "casings", [])):
+            if hasattr(c, 'destroy'):
+                c.destroy()
+        for g in list(getattr(self, "grenades", [])):
+            if hasattr(g, 'destroy'):
+                g.destroy()
+        if hasattr(self, "vfx") and hasattr(self.vfx, "destroy"):
+            self.vfx.destroy()
+        self.userExit()
 
     def _do_primary_click(self):
-        if not self.puppet.is_holding_gun():
-            t_pos = self.puppet.get_torso_pos()
-            for p in self.props:
-                if not getattr(p, "is_held", False) and (p.get_pos() - t_pos).length() < 1.35:
-                    self.hit_stop.trigger(0.048)
-                    self.trauma_system.add_trauma(0.24)
-                    break
+        if self.paused:
+            return
         self.puppet.trigger_primary_action(self.props, self.current_3d_target)
 
     def _do_pickup(self):
+        if self.paused:
+            return
         self.puppet.trigger_pickup(self.props)
+        self._props_dirty = True
 
     def _toggle_ice(self):
+        if self.paused:
+            return
         is_ice = self.puppet.toggle_ice_mode()
         self.ground_node.setFriction(0.04 if is_ice else 0.50)
         if is_ice:
@@ -814,15 +970,30 @@ class PuppetEngine(ShowBase):
         else:
             self.gv.setColor(0.20, 0.46, 0.22, 1)
 
+    def _letter_down(self, is_btn, ch):
+        return is_btn(KeyboardButton.asciiKey(ch.lower())) or is_btn(KeyboardButton.asciiKey(ch.upper()))
+
+    def _set_hud_text(self, node, value, cache_attr):
+        if getattr(self, cache_attr, None) != value:
+            node.setText(value)
+            setattr(self, cache_attr, value)
+
     def _update(self, task):
+        if getattr(self, "paused", False):
+            return task.cont
+
         raw_dt = min(globalClock.getDt(), PHYSICS_MAX_DT)
         dt = self.hit_stop.process_dt(raw_dt)
 
         # ── UNRESTRICTED FULL 360° MOUSE LOOK ──
         if self.mouse_locked and getattr(self, "mouseWatcherNode", None) and self.mouseWatcherNode.hasMouse():
+            if not self.win or not self.win.getProperties().getOpen():
+                return task.cont
             md = self.win.getPointer(0)
             cx = self.win.getXSize() // 2
             cy = self.win.getYSize() // 2
+            if cx <= 0 or cy <= 0:
+                return task.cont
             dx = md.getX() - cx
             dy = md.getY() - cy
 
@@ -854,7 +1025,7 @@ class PuppetEngine(ShowBase):
         ideal_cam_world = self.render.getRelativePoint(self.cam_pitch_pivot, Point3(self.shoulder_x, -self.cam_dist, 0.20))
         p_from = Point3(target_pos)
         p_to   = Point3(ideal_cam_world)
-        cam_occ_ray = self.bullet.rayTestClosest(p_from, p_to)
+        cam_occ_ray = self.bullet.rayTestClosest(p_from, p_to, BitMask32(RAY_MASK_CAMERA))
         if cam_occ_ray.hasHit() and cam_occ_ray.getNode() != self.puppet.physics_body:
             occ_dist = (cam_occ_ray.getHitPos() - p_from).length()
             actual_dist = max(1.0, min(self.cam_dist, occ_dist - CAM_COLLISION_MARGIN))
@@ -882,7 +1053,7 @@ class PuppetEngine(ShowBase):
             p_from = Point3(cam_world_pos)
             p_to   = Point3(cam_world_pos + cam_fwd * 100.0)
 
-            cam_ray = self.bullet.rayTestClosest(p_from, p_to)
+            cam_ray = self.bullet.rayTestClosest(p_from, p_to, BitMask32(RAY_MASK_AIM))
             if cam_ray.hasHit() and cam_ray.getNode() != self.puppet.physics_body:
                 self.current_3d_target = cam_ray.getHitPos()
             else:
@@ -892,29 +1063,40 @@ class PuppetEngine(ShowBase):
 
         # ── DIRECT HARDWARE POLLING (Continuous Shooting & Movement) ──
         is_btn = self.mouseWatcherNode.isButtonDown if getattr(self, "mouseWatcherNode", None) else lambda k: False
-        w_down = is_btn(KeyboardButton.asciiKey('w')) or is_btn(KeyboardButton.up())
-        s_down = is_btn(KeyboardButton.asciiKey('s')) or is_btn(KeyboardButton.down())
-        a_down = is_btn(KeyboardButton.asciiKey('a')) or is_btn(KeyboardButton.left())
-        d_down = is_btn(KeyboardButton.asciiKey('d')) or is_btn(KeyboardButton.right())
+        w_down = self._letter_down(is_btn, 'w') or is_btn(KeyboardButton.up())
+        s_down = self._letter_down(is_btn, 's') or is_btn(KeyboardButton.down())
+        a_down = self._letter_down(is_btn, 'a') or is_btn(KeyboardButton.left())
+        d_down = self._letter_down(is_btn, 'd') or is_btn(KeyboardButton.right())
         shift_down = (is_btn(KeyboardButton.shift()) or
                       is_btn(KeyboardButton.lshift()) or
                       is_btn(KeyboardButton.rshift()))
         space_down = is_btn(KeyboardButton.space())
-        lmb_held   = is_btn(MouseButton.one()) or is_btn(KeyboardButton.asciiKey('f'))
+        lmb_held   = is_btn(MouseButton.one()) or self._letter_down(is_btn, 'f')
+
+        gp_mx, gp_my, gp_jump, gp_sprint, gp_shoot = self._poll_gamepad()
+        space_down = space_down or gp_jump
+        shift_down = shift_down or gp_sprint
+        lmb_held = lmb_held or gp_shoot
 
         yr = math.radians(self.cam_yaw)
         fwd_x = -math.sin(yr); fwd_y =  math.cos(yr)
         rgt_x =  math.cos(yr); rgt_y =  math.sin(yr)
 
-        raw_x = (1.0 if d_down else 0.0) - (1.0 if a_down else 0.0)
-        raw_y = (1.0 if w_down else 0.0) - (1.0 if s_down else 0.0)
+        raw_x = (1.0 if d_down else 0.0) - (1.0 if a_down else 0.0) + gp_mx
+        raw_y = (1.0 if w_down else 0.0) - (1.0 if s_down else 0.0) + gp_my
+        raw_x = max(-1.0, min(1.0, raw_x))
+        raw_y = max(-1.0, min(1.0, raw_y))
 
         norm_x, norm_y = box_normalize_to_circle(raw_x, raw_y)
 
         world_mx = rgt_x * norm_x + fwd_x * norm_y
         world_my = rgt_y * norm_x + fwd_y * norm_y
 
-        self.puppet.apply_movement(world_mx, world_my, space_down, shift_down, lmb_held, dt, self.cam_yaw, self.current_3d_target)
+        self.puppet.apply_movement(world_mx, world_my, space_down, shift_down, lmb_held, dt, self.cam_yaw, self.current_3d_target, self.props)
+        if self.puppet.just_respawned:
+            tp = self.puppet.get_torso_pos()
+            self.cam_pos_spring.reset((tp.x, tp.y, tp.z + 0.45))
+            self.cam_pivot.setPos(tp + Vec3(0, 0, 0.45))
 
         # ── CONTEXTUAL PROXIMITY PROMPTS ──
         puppet_pos = self.puppet.get_torso_pos()
@@ -929,33 +1111,44 @@ class PuppetEngine(ShowBase):
                 min_dist = d
                 nearest_prop = prop
 
+        prompt = ""
         if nearest_prop:
             if getattr(nearest_prop, "is_gun", False):
                 g_type = nearest_prop.weapon_type
                 if g_type in self.puppet.weapons_inventory:
-                    self.prompt_text.setText(f"[E / RMB] Take Ammo (+{nearest_prop.cfg['ammo_pickup']} Rounds)")
+                    prompt = f"[E / RMB] Take Ammo (+{nearest_prop.cfg['ammo_pickup']} Rounds)"
                 else:
-                    self.prompt_text.setText(f"[E / RMB] Pick Up {nearest_prop.name}")
+                    prompt = f"[E / RMB] Pick Up {nearest_prop.name}"
+            elif getattr(nearest_prop, "is_grenade_pickup", False):
+                prompt = f"[E / RMB] Take {nearest_prop.name} (+{nearest_prop.grenade_amount})"
             else:
-                self.prompt_text.setText(f"[E / RMB] Pick Up {nearest_prop.name}")
-        else:
-            self.prompt_text.setText("")
+                prompt = f"[E / RMB] Pick Up {nearest_prop.name}"
+        self._set_hud_text(self.prompt_text, prompt, "_prev_prompt_text")
 
         # ── WEAPON & AMMO HUD UPDATE ──
-        grenade_tag = f"  |  FRAG: {self.puppet.grenades_count} [G]"
+        grenade_tag = f"  |  FRAG: {self.puppet.grenades_count}/{MAX_GRENADES} [G]"
         if self.puppet.is_holding_gun():
             self.crosshair.show()
             gun = self.puppet.get_active_gun()
             if self.puppet.is_reloading:
-                self.hud_ammo.setText(f"[{gun.name.upper()}]  |  [RELOADING...]{grenade_tag}")
+                ammo_text = f"[{gun.name.upper()}]  |  [RELOADING...]{grenade_tag}"
             else:
-                self.hud_ammo.setText(f"[{gun.name.upper()}]  |  AMMO: {gun.ammo_mag} / {gun.ammo_reserve}{grenade_tag}")
+                ammo_text = f"[{gun.name.upper()}]  |  AMMO: {gun.ammo_mag} / {gun.ammo_reserve}{grenade_tag}"
         elif self.puppet.held_prop:
             self.crosshair.hide()
-            self.hud_ammo.setText(f"[HOLDING {self.puppet.held_prop.name.upper()}]{grenade_tag}")
+            ammo_text = f"[HOLDING {self.puppet.held_prop.name.upper()}]{grenade_tag}"
         else:
             self.crosshair.hide()
-            self.hud_ammo.setText(f"[UNARMED] (PUNCH / THROW){grenade_tag}")
+            ammo_text = f"[UNARMED] (PUNCH / THROW){grenade_tag}"
+        self._set_hud_text(self.hud_ammo, ammo_text, "_prev_hud_text")
+
+        hp = int(round(self.puppet.health))
+        hp_col = (0.55, 1.0, 0.55, 0.95) if hp > 40 else ((1.0, 0.75, 0.25, 0.95) if hp > 15 else (1.0, 0.35, 0.30, 0.95))
+        hp_text = f"HP {hp}"
+        if hp_text != getattr(self, "_prev_hp_text", ""):
+            self.hud_hp.setText(hp_text)
+            self.hud_hp.setFg(Vec4(*hp_col))
+            self._prev_hp_text = hp_text
 
         # Update VFX via unified zero-allocation pool
         self.vfx.update(dt)
@@ -968,22 +1161,45 @@ class PuppetEngine(ShowBase):
             self.flash_light.update(dt)
 
         # Update Physical Spent Shell Casings
-        self.casings = [c for c in self.casings if c.update(dt)]
+        self.casings = deque(c for c in self.casings if c.update(dt))
 
         # Update Prop Aerodynamics & Clean Destroyed Props
-        for prop in self.props:
-            if hasattr(prop, "update_physics"):
-                prop.update_physics(dt)
-        self.props = [p for p in self.props if not getattr(p, "has_exploded", False)]
+        for p in self.props:
+            if hasattr(p, "update_physics"):
+                p.update_physics(dt)
+            pos = p.get_pos()
+            if pos.z < KILL_FLOOR_Z or abs(pos.x) > ARENA_ESCAPE_LIMIT or abs(pos.y) > ARENA_ESCAPE_LIMIT:
+                if hasattr(p, 'destroy'):
+                    p.destroy()
+                p.has_exploded = True
+                self._props_dirty = True
+
+        alive_props = [p for p in self.props if not getattr(p, "has_exploded", False)]
+        if len(alive_props) != len(self.props):
+            self._props_dirty = True
+        self.props = alive_props
+        self._rebuild_prop_lookup()
+
+        # Respawn character if fallen off world or tunneled past the arena
+        t_now = self.puppet.get_torso_pos()
+        if t_now.z < KILL_FLOOR_Z or abs(t_now.x) > ARENA_ESCAPE_LIMIT or abs(t_now.y) > ARENA_ESCAPE_LIMIT:
+            self.puppet.respawn_at(Vec3(0, 0, 0))
+            self.cam_pos_spring.reset((0.0, 0.0, 3.0))
 
         # Step Bullet physics with deterministic substeps
         if dt > 0.0001:
             self.bullet.doPhysics(dt, PHYSICS_SUBSTEPS, PHYSICS_FIXED_DT)
 
-        # Update Drop Shadow
+        # Update Drop Shadow onto whatever is under the puppet
         t_pos = self.puppet.get_torso_pos()
-        self.shadow_np.setPos(t_pos.x, t_pos.y, 0.004)
-        h_factor = max(0.1, 1.0 - (t_pos.z * 0.25))
+        shadow_z = 0.004
+        sh_from = Point3(t_pos.x, t_pos.y, t_pos.z + 0.2)
+        sh_to = Point3(t_pos.x, t_pos.y, -2.0)
+        sh_ray = self.bullet.rayTestClosest(sh_from, sh_to, BitMask32(RAY_MASK_GROUND))
+        if sh_ray.hasHit() and sh_ray.getNode() != self.puppet.physics_body:
+            shadow_z = sh_ray.getHitPos().z + 0.004
+        self.shadow_np.setPos(t_pos.x, t_pos.y, shadow_z)
+        h_factor = max(0.1, 1.0 - (max(0.0, t_pos.z - shadow_z) * 0.25))
         self.shadow_np.setScale(h_factor)
         self.shadow_np.setColor(0.08, 0.16, 0.08, 0.6 * h_factor)
 

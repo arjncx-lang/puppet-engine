@@ -1,11 +1,11 @@
 # character.py
 # Complete PuppetCharacter Engine with Procedural IK, Exact Spring-Dampers & Physics Biomechanics
 import math, random
-from panda3d.core import Vec3, TransformState, Point3, BitMask32
+from panda3d.core import Vec3, Point3, BitMask32
 from panda3d.bullet import (BulletRigidBodyNode, BulletCapsuleShape, ZUp)
 from physics_constants import *
 from physics_math import (
-    box_normalize_to_circle,
+    box_normalize_to_circle,  # Exported for main.py
     SpringDamper1D,
     SpringDamper3D,
     calculate_centrifugal_bank_angle,
@@ -20,9 +20,7 @@ from physics_math import (
     ProceduralWeaponController,
     solve_two_bone_ik_3d,
     calculate_ballistica_arm_swing,
-    calculate_ballistica_arm_swing_anchors,
     calculate_ballistica_punch_momentum,
-    calculate_ballistica_airborne_flail,
     calculate_ballistica_airborne_arm_anchors,
     calculate_ballistica_pickup_reach_anchors,
     calculate_ballistica_punch_ik_anchors,
@@ -33,8 +31,10 @@ from physics_math import (
     calculate_ballistica_airborne_legs,
     calculate_ballistica_limb_stretch,
     calculate_ballistica_throw_physics,
+    is_bad_vec3,
+    sanitize_vec3,
 )
-from props import make_sharp_box
+from props import make_sharp_box, copy_sphere, enable_ccd
 
 
 class PuppetCharacter:
@@ -93,11 +93,23 @@ class PuppetCharacter:
         self.punch_cooldown  = 0.0
         self.is_spin_punch   = False
 
+        # Ballistica punch_power_ sweet spot (spaz_node.cc:2087-2097)
+        # Sin curve that peaks at 100ms into the 300ms punch window → timing-based damage
+        self.punch_power       = 0.0   # 0.0 → 1.0, scales hit damage
+        self.punch_hit_targets = set() # Targets already struck during the current swing
+
         # Ballistica Angular & Linear Punch Momentum Accumulators (spaz_node.cc:2060-2086)
         self.punch_mom_ang_d = 0.0
         self.punch_mom_ang_m = 0.0
         self.punch_mom_lin_d = 0.0
         self.punch_mom_lin_m = 0.0
+
+        # Head slam impact damage (spaz_node.cc:2282-2313)
+        # Tracks full 3D velocity between frames; sudden braking = wall impact = damage
+        self.prev_full_vel          = Vec3(0, 0, 0)
+        self.slam_damage_accum      = 0.0   # accumulated damage awaiting dispatch
+        self.slam_dispatch_cooldown = 0.0   # prevents spam (500ms cooldown)
+        self.last_external_impulse_time = 0.0  # set when blast/punch hit us
 
         # PUBG Multi-Weapon Inventory & Back Holsters
         self.weapons_inventory = {}     # { "pistol": gun_obj, "rifle": gun_obj, "shotgun": gun_obj }
@@ -111,10 +123,17 @@ class PuppetCharacter:
         self.gun_recoil_pitch  = 0.0
         self.is_reloading      = False
         self.reload_timer      = 0.0
+        self.reload_weapon_slot = None
+        self.health            = PLAYER_MAX_HEALTH
+        self.respawn_timer     = 0.0
+        self.just_respawned    = False
+        self.on_ground         = False
+        self.bicycle_kick_timer = 0.0
+        self.bicycle_kick_cooldown = 0.0
+        self._spawn_pos        = Vec3(*start_pos) if not isinstance(start_pos, Vec3) else Vec3(start_pos)
 
         # Knockout & Dizziness
         self.knockout_timer  = 0.0
-        self.continuous_spin_time = 0.0
 
         # Head Jolt
         self.prev_vel_z      = 0.0
@@ -179,8 +198,6 @@ class PuppetCharacter:
         self.has_screamed_this_fall = False
 
         # Ballistica limb mesh dynamic elasticity
-        self.arm_stretch       = 1.0
-        self.leg_stretch       = 1.0
 
         self._build(start_pos)
 
@@ -192,14 +209,15 @@ class PuppetCharacter:
         capsule_shape = BulletCapsuleShape(TORSO_RADIUS * 1.05, total_height * 0.5, ZUp)
 
         node = BulletRigidBodyNode("puppet_main")
-        node.setMass(6.0)
+        node.setMass(CHARACTER_MASS)
         node.addShape(capsule_shape)
-        node.setLinearDamping(0.15)
+        node.setLinearDamping(0.22)   # Raised: reduces micro-jitter from repeated prop contacts
         node.setAngularDamping(0.35)
-        node.setFriction(0.35)
+        node.setFriction(0.20)        # Lowered: prevents catching on prop edges mid-collision
         node.setDeactivationEnabled(False)
         node.setAngularFactor(Vec3(0, 0, 1))
         node.setIntoCollideMask(BitMask32.bit(COLLISION_GROUP_CHAR))
+        enable_ccd(node, CCD_SPHERE_RADIUS_CHAR)
 
         self.root_np = R.attachNewNode(node)
         spawn_z = z + total_height * 0.5 + 0.1
@@ -251,46 +269,25 @@ class PuppetCharacter:
 
         if L:
             # Torso & Pelvis
-            self.torso_mesh = L.loadModel("models/misc/sphere")
-            self.torso_mesh.setScale(TORSO_RADIUS, TORSO_RADIUS, TORSO_HEIGHT * 0.55)
-            self.torso_mesh.setColor(0.22, 0.48, 0.92, 1)
-            self.torso_mesh.reparentTo(self.torso_pivot)
+            self.torso_mesh = copy_sphere(L, self.torso_pivot, (TORSO_RADIUS, TORSO_RADIUS, TORSO_HEIGHT * 0.55), (0.22, 0.48, 0.92, 1))
             self.skin_nodes["torso"] = self.torso_mesh
 
-            self.pelvis_mesh = L.loadModel("models/misc/sphere")
-            self.pelvis_mesh.setScale(PELVIS_RADIUS * 1.05, PELVIS_RADIUS * 1.05, PELVIS_HEIGHT * 0.6)
-            self.pelvis_mesh.setColor(0.18, 0.40, 0.82, 1)
-            self.pelvis_mesh.setPos(0, 0, -(TORSO_HEIGHT * 0.42))
-            self.pelvis_mesh.reparentTo(self.torso_pivot)
+            self.pelvis_mesh = copy_sphere(L, self.torso_pivot, (PELVIS_RADIUS * 1.05, PELVIS_RADIUS * 1.05, PELVIS_HEIGHT * 0.6), (0.18, 0.40, 0.82, 1), pos=(0, 0, -(TORSO_HEIGHT * 0.42)))
             self.skin_nodes["pelvis"] = self.pelvis_mesh
 
             # Head
-            self.head_mesh = L.loadModel("models/misc/sphere")
-            self.head_mesh.setScale(HEAD_RADIUS, HEAD_RADIUS * 0.98, HEAD_RADIUS * 1.05)
-            self.head_mesh.setColor(0.96, 0.78, 0.58, 1)
-            self.head_mesh.reparentTo(self.head_pivot)
+            self.head_mesh = copy_sphere(L, self.head_pivot, (HEAD_RADIUS, HEAD_RADIUS * 0.98, HEAD_RADIUS * 1.05), (0.96, 0.78, 0.58, 1))
 
             # Eyes
             for side, sx in [("left", -EYE_OFFSET_X), ("right", EYE_OFFSET_X)]:
                 eye_socket = self.head_pivot.attachNewNode(f"{side}_eye")
                 eye_socket.setPos(sx, EYE_OFFSET_Y, EYE_OFFSET_Z)
 
-                white = L.loadModel("models/misc/sphere")
-                white.setScale(EYE_RADIUS)
-                white.setColor(0.98, 0.98, 0.98, 1)
-                white.reparentTo(eye_socket)
+                copy_sphere(L, eye_socket, EYE_RADIUS, (0.98, 0.98, 0.98, 1))
 
-                pupil = L.loadModel("models/misc/sphere")
-                pupil.setScale(PUPIL_RADIUS, PUPIL_RADIUS * 0.6, PUPIL_RADIUS)
-                pupil.setColor(0.10, 0.12, 0.20, 1)
-                pupil.setPos(0, EYE_RADIUS * 0.65, 0)
-                pupil.reparentTo(eye_socket)
+                pupil = copy_sphere(L, eye_socket, (PUPIL_RADIUS, PUPIL_RADIUS * 0.6, PUPIL_RADIUS), (0.10, 0.12, 0.20, 1), pos=(0, EYE_RADIUS * 0.65, 0))
 
-                eyelid = L.loadModel("models/misc/sphere")
-                eyelid.setScale(EYE_RADIUS * 1.10, EYE_RADIUS * 1.05, EYE_RADIUS * 0.5)
-                eyelid.setColor(0.96, 0.78, 0.58, 1)
-                eyelid.setPos(0, 0, EYE_RADIUS * 0.5)
-                eyelid.reparentTo(eye_socket)
+                eyelid = copy_sphere(L, eye_socket, (EYE_RADIUS * 1.10, EYE_RADIUS * 1.05, EYE_RADIUS * 0.5), (0.96, 0.78, 0.58, 1), pos=(0, 0, EYE_RADIUS * 0.5))
                 eyelid.hide()
 
                 self.eyes.append({"socket": eye_socket, "eyelid": eyelid, "pupil": pupil, "side": side})
@@ -311,17 +308,10 @@ class PuppetCharacter:
                 shoulder_pivot = self.arm_pivots[side]
 
                 # 1. Deltoid Knuckle Cap (smooth overlapping ball joint at shoulder)
-                sh_cap = L.loadModel("models/misc/sphere")
-                sh_cap.setScale(ARM_RADIUS * 1.05)
-                sh_cap.setColor(0.88, 0.56, 0.18, 1)
-                sh_cap.reparentTo(shoulder_pivot)
+                copy_sphere(L, shoulder_pivot, ARM_RADIUS * 1.05, (0.88, 0.56, 0.18, 1))
 
                 # 2. Upper arm bicep sleeve extending along -Z from 0 to -L1
-                upper = L.loadModel("models/misc/sphere")
-                upper.setScale(ARM_RADIUS * 0.95, ARM_RADIUS * 0.95, L1 * 0.5)
-                upper.setColor(0.88, 0.56, 0.18, 1)
-                upper.setPos(0, 0, -(L1 * 0.5))
-                upper.reparentTo(shoulder_pivot)
+                upper = copy_sphere(L, shoulder_pivot, (ARM_RADIUS * 0.95, ARM_RADIUS * 0.95, L1 * 0.5), (0.88, 0.56, 0.18, 1), pos=(0, 0, -(L1 * 0.5)))
                 self.upper_arms[side] = upper
 
                 # 3. Articulated Elbow Pivot (strictly parented at (0, 0, -L1))
@@ -330,18 +320,11 @@ class PuppetCharacter:
                 self.elbow_pivots[side] = elbow
 
                 # 4. Seamless Overlapping Elbow Knuckle Cap (fills joint at (0, 0, 0))
-                el_cap = L.loadModel("models/misc/sphere")
-                el_cap.setScale(ARM_RADIUS * 0.92)
-                el_cap.setColor(0.88, 0.56, 0.18, 1)
-                el_cap.reparentTo(elbow)
+                el_cap = copy_sphere(L, elbow, ARM_RADIUS * 0.92, (0.88, 0.56, 0.18, 1))
                 self.elbow_caps[side] = el_cap
 
                 # 5. Forearm sleeve extending along -Z from 0 to -L2
-                forearm = L.loadModel("models/misc/sphere")
-                forearm.setScale(ARM_RADIUS * 0.88, ARM_RADIUS * 0.88, L2 * 0.5)
-                forearm.setColor(0.88, 0.56, 0.18, 1)
-                forearm.setPos(0, 0, -(L2 * 0.5))
-                forearm.reparentTo(elbow)
+                forearm = copy_sphere(L, elbow, (ARM_RADIUS * 0.88, ARM_RADIUS * 0.88, L2 * 0.5), (0.88, 0.56, 0.18, 1), pos=(0, 0, -(L2 * 0.5)))
                 self.forearms[side] = forearm
 
                 # 6. Hand Node strictly parented at (0, 0, -L2)
@@ -385,11 +368,7 @@ class PuppetCharacter:
                 hip_pivot = self.leg_pivots[side]
 
                 # 1. Upper Thigh sleeve along -Z from 0 to -L_thigh
-                thigh = L.loadModel("models/misc/sphere")
-                thigh.setScale(LEG_RADIUS * 0.95, LEG_RADIUS * 0.95, L_thigh * 0.5)
-                thigh.setColor(0.18, 0.40, 0.82, 1)
-                thigh.setPos(0, 0, -(L_thigh * 0.5))
-                thigh.reparentTo(hip_pivot)
+                thigh = copy_sphere(L, hip_pivot, (LEG_RADIUS * 0.95, LEG_RADIUS * 0.95, L_thigh * 0.5), (0.18, 0.40, 0.82, 1), pos=(0, 0, -(L_thigh * 0.5)))
                 self.thigh_meshes[side] = thigh
 
                 # 2. Articulated Knee Pivot at (0, 0, -L_thigh)
@@ -398,18 +377,11 @@ class PuppetCharacter:
                 self.knee_pivots[side] = knee
 
                 # 3. Overlapping Knee Knuckle Cap
-                knee_cap = L.loadModel("models/misc/sphere")
-                knee_cap.setScale(KNEE_RADIUS)
-                knee_cap.setColor(0.18, 0.40, 0.82, 1)
-                knee_cap.reparentTo(knee)
+                knee_cap = copy_sphere(L, knee, KNEE_RADIUS, (0.18, 0.40, 0.82, 1))
                 self.knee_caps[side] = knee_cap
 
                 # 4. Lower Shin sleeve along -Z from 0 to -L_shin
-                shin = L.loadModel("models/misc/sphere")
-                shin.setScale(LEG_RADIUS * 0.88, LEG_RADIUS * 0.88, L_shin * 0.5)
-                shin.setColor(0.18, 0.40, 0.82, 1)
-                shin.setPos(0, 0, -(L_shin * 0.5))
-                shin.reparentTo(knee)
+                shin = copy_sphere(L, knee, (LEG_RADIUS * 0.88, LEG_RADIUS * 0.88, L_shin * 0.5), (0.18, 0.40, 0.82, 1), pos=(0, 0, -(L_shin * 0.5)))
                 self.shin_meshes[side] = shin
 
                 # 5. Articulated Ankle Pivot at (0, 0, -L_shin)
@@ -418,11 +390,7 @@ class PuppetCharacter:
                 self.ankle_pivots[side] = ankle
 
                 # 6. Ergonomic Shoe/Foot
-                shoe = L.loadModel("models/misc/sphere")
-                shoe.setScale(FOOT_RADIUS * 0.95, FOOT_RADIUS * 1.3, FOOT_RADIUS * 0.65)
-                shoe.setColor(0.20, 0.20, 0.24, 1)
-                shoe.setPos(0, FOOT_RADIUS * 0.35, -0.01)
-                shoe.reparentTo(ankle)
+                shoe = copy_sphere(L, ankle, (FOOT_RADIUS * 0.95, FOOT_RADIUS * 1.3, FOOT_RADIUS * 0.65), (0.20, 0.20, 0.24, 1), pos=(0, FOOT_RADIUS * 0.35, -0.01))
                 self.shoe_meshes[side] = shoe
 
     def set_dust_callback(self, cb): self.dust_callback = cb
@@ -468,6 +436,9 @@ class PuppetCharacter:
             new_idx = (cur_idx + direction) % len(available)
             self.active_gun_slot = available[new_idx]
 
+        self.is_reloading = False
+        self.reload_timer = 0.0
+
         if self.sfx_callback:
             self.sfx_callback("gun_pickup")
         return True
@@ -481,11 +452,15 @@ class PuppetCharacter:
 
         if self.active_gun_slot == gun_type:
             self.active_gun_slot = None
+            self.is_reloading = False
+            self.reload_timer = 0.0
             if self.sfx_callback:
                 self.sfx_callback("gun_pickup")
             return True
 
         self.active_gun_slot = gun_type
+        self.is_reloading = False
+        self.reload_timer = 0.0
         if self.sfx_callback:
             self.sfx_callback("gun_pickup")
         return True
@@ -495,13 +470,14 @@ class PuppetCharacter:
         if gun and not self.is_reloading:
             if gun.ammo_mag < gun.cfg["mag_size"] and gun.ammo_reserve > 0:
                 self.is_reloading = True
-                self.reload_timer = 0.50
+                self.reload_timer = float(gun.cfg.get("reload_time", RELOAD_TIME))
+                self.reload_weapon_slot = self.active_gun_slot
                 if self.sfx_callback:
                     self.sfx_callback("reload")
                 return True
         return False
 
-    def trigger_fire(self, target_3d_point):
+    def trigger_fire(self, target_3d_point=None):
         if self.knockout_timer > 0.0 or self.is_reloading:
             return False
 
@@ -538,6 +514,11 @@ class PuppetCharacter:
         torso_pos = self.root_np.getPos()
         fwd = self.get_forward_vector()
         muzzle_pos = torso_pos + fwd * 0.50 + Vec3(0, 0, 0.38)
+
+        if target_3d_point is None or is_bad_vec3(target_3d_point):
+            target_3d_point = torso_pos + fwd * 50.0 + Vec3(0, 0, 0.38)
+        else:
+            target_3d_point = sanitize_vec3(target_3d_point)
 
         # Eject 1 physical spent shell casing per trigger pull
         if self.casing_callback:
@@ -579,6 +560,7 @@ class PuppetCharacter:
 
         self.punch_timer = PUNCH_DURATION
         self.punch_cooldown = PUNCH_DURATION * 0.7
+        self.punch_hit_targets.clear()
 
         # Ballistica dynamic hand selection: couple punch hand to spin direction if turning fast
         if abs(self.angular_vel_y) < 0.35:
@@ -591,33 +573,79 @@ class PuppetCharacter:
 
         self.is_spin_punch = (abs(self.angular_vel_y) > 4.5 or abs(self.turn_diff) > 45.0)
 
+        # Immediate point-blank strike test on button press
+        if targets_list:
+            self._update_punch_hits(targets_list)
+
+        return True
+
+    def _update_punch_hits(self, targets_list):
+        """Continuous physical strike test along fist trajectory (Ballistica spaz_node.cc:3686-3707).
+        Evaluates punch_power sweet-spot curve, forward running momentum, and spin velocity."""
+        if not targets_list or self.punch_timer <= 0.0:
+            return
+
         torso_pos = self.root_np.getPos()
         rad = math.radians(self.facing)
-        fwd = Vec3(-math.sin(rad), math.cos(rad), 0)
+        facing_fwd = Vec3(-math.sin(rad), math.cos(rad), 0)
+        facing_rgt = Vec3(facing_fwd.y, -facing_fwd.x, 0)
+        hand_sign = 1.0 if self.punch_right else -1.0
 
-        hit_reach = 1.35 if self.is_spin_punch else 0.95
-        punch_point = torso_pos + fwd * (0.68 if not self.is_spin_punch else 0.0)
+        # Ballistica dynamic strike vector: punches follow movement/steered direction when moving
+        if abs(self.punch_dir_x) > 0.01 or abs(self.punch_dir_z) > 0.01:
+            eff_fwd = Vec3(self.punch_dir_x, -self.punch_dir_z, 0).normalized()
+        else:
+            eff_fwd = facing_fwd
+
+        hit_reach = 1.25 if self.is_spin_punch else 0.96
+        # Lunge extension: sprinting / running forward carries punch forward
+        lunge = 0.12 * self.run_gas
+        punch_point = (torso_pos +
+                       eff_fwd * ((0.58 if not self.is_spin_punch else 0.22) + lunge) +
+                       facing_rgt * (0.16 * hand_sign) +
+                       Vec3(0, 0, 0.28))
+        min_dot = SPIN_PUNCH_FORWARD_DOT if self.is_spin_punch else PUNCH_FORWARD_DOT
 
         # Ballistica momentum scaling: angular and linear sprint velocity augment impact force
         momentum_mult = 1.0 + min(1.5, self.punch_mom_ang_m * 0.45 + self.punch_mom_lin_m * 0.35)
-        impulse_mag = PUNCH_IMPULSE * (SPIN_PUNCH_MULT if self.is_spin_punch else 1.0) * momentum_mult
+        # Ballistica punch_power_ sweet spot: timing multiplier (peaks ~1.0 at 100ms)
+        power_mult = max(0.40, self.punch_power)
+        impulse_mag = PUNCH_IMPULSE * (SPIN_PUNCH_MULT if self.is_spin_punch else 1.0) * momentum_mult * power_mult
 
         hit_any = False
         for target in targets_list:
-            if target == self.held_prop:
+            if target in self.punch_hit_targets:
+                continue
+            if target == self.held_prop or getattr(target, "is_held", False):
+                continue
+            if getattr(target, "is_gun", False) and target in self.weapons_inventory.values():
                 continue
             t_pos = target.get_pos()
-            dist = (t_pos - punch_point).length()
-            if dist < hit_reach:
-                impact_dir = (t_pos - torso_pos).normalized()
-                impact = (impact_dir + Vec3(0, 0, 0.45)) * impulse_mag
-                target.apply_impulse(impact)
-                hit_any = True
+            to_t = t_pos - punch_point
+            dist = to_t.length()
+            if dist >= hit_reach or dist < 0.001:
+                continue
+            if to_t.normalized().dot(eff_fwd) < min_dot and not self.is_spin_punch:
+                continue
+            impact_dir = (t_pos - torso_pos)
+            if impact_dir.lengthSquared() < 0.0001:
+                impact_dir = eff_fwd
+            else:
+                impact_dir = impact_dir.normalized()
+            impact = (impact_dir + Vec3(0, 0, 0.45)) * impulse_mag
+            target.apply_impulse(impact)
+            if hasattr(target, "take_damage"):
+                base_dmg = 12.0 if not self.is_spin_punch else 20.0
+                target.take_damage(base_dmg * power_mult, t_pos)
+            # Tag recipient: the impulse we just gave them is "external" so their slam system
+            # won't double-count being punched as a wall slam.
+            if hasattr(target, "last_external_impulse_time"):
+                target.last_external_impulse_time = getattr(target, "anim_time", self.anim_time)
+            self.punch_hit_targets.add(target)
+            hit_any = True
 
         if hit_any and self.sfx_callback:
             self.sfx_callback("punch_hit")
-
-        return True
 
 
     def trigger_pickup(self, targets_list):
@@ -638,20 +666,37 @@ class PuppetCharacter:
 
         closest_target = None
         closest_dist = PICKUP_RADIUS
+        owned_guns = set(self.weapons_inventory.values())
 
         for target in targets_list:
+            if getattr(target, "is_held", False):
+                continue
+            if target in owned_guns:
+                continue
+            if getattr(target, "has_exploded", False):
+                continue
             dist = (target.get_pos() - search_point).length()
             if dist < closest_dist:
                 closest_dist = dist
                 closest_target = target
 
         if closest_target:
+            if getattr(closest_target, "is_grenade_pickup", False):
+                add = int(getattr(closest_target, "grenade_amount", GRENADE_PICKUP_COUNT))
+                self.grenades_count = min(MAX_GRENADES, self.grenades_count + add)
+                if self.sfx_callback:
+                    self.sfx_callback("gun_pickup")
+                closest_target.has_exploded = True
+                closest_target.destroy()
+                return ("grenades", add, closest_target.name)
             if getattr(closest_target, "is_gun", False):
                 g_type = closest_target.weapon_type
                 if g_type in self.weapons_inventory:
                     self.weapons_inventory[g_type].add_ammo(closest_target.cfg["ammo_pickup"])
                     if self.sfx_callback:
                         self.sfx_callback("reload")
+                    closest_target.has_exploded = True
+                    closest_target.destroy()
                     return ("ammo", closest_target.cfg["ammo_pickup"], closest_target.name)
                 else:
                     self.weapons_inventory[g_type] = closest_target
@@ -662,12 +707,53 @@ class PuppetCharacter:
                     return ("weapon", closest_target.name)
             else:
                 self.held_prop = closest_target
+                if self.active_gun_slot is not None and self.active_gun_slot in self.weapons_inventory:
+                    gun = self.weapons_inventory.get(self.active_gun_slot)
+                    if gun and gun.np and not gun.np.isEmpty():
+                        holster_socket = self.back_holster_sockets.get(gun.cfg["slot"])
+                        if holster_socket:
+                            gun.np.wrtReparentTo(holster_socket)
+                            gun.is_holstered = True
+                    self.active_gun_slot = None
                 self.lift_progress = 0.0
                 self.last_pickup_time = self.anim_time
                 closest_target.set_held(True, holder=self)
                 return ("prop", closest_target.name)
 
         return None
+
+    def drop_active_weapon(self):
+        """Put the equipped (or first holstered) gun back into the world."""
+        if self.knockout_timer > 0.0 or self.health <= 0.0:
+            return False
+        gun = self.get_active_gun()
+        drop_type = self.active_gun_slot
+        if gun is None:
+            if not self.weapons_inventory:
+                return False
+            drop_type = next(iter(self.weapons_inventory))
+            gun = self.weapons_inventory[drop_type]
+        if gun is None or getattr(gun, "has_exploded", False):
+            return False
+        if drop_type in self.weapons_inventory:
+            del self.weapons_inventory[drop_type]
+        if self.active_gun_slot == drop_type:
+            self.active_gun_slot = None
+        self.is_reloading = False
+        self.reload_timer = 0.0
+
+        if gun.np and not gun.np.isEmpty():
+            gun.np.wrtReparentTo(self.render)
+        gun.is_holstered = False
+        gun.set_held(False)
+
+        fwd = self.get_forward_vector()
+        drop_pos = self.root_np.getPos() + fwd * WEAPON_DROP_FORWARD + Vec3(0, 0, 0.28)
+        gun.set_pos(drop_pos)
+        gun.set_linear_velocity(fwd * 3.2 + Vec3(0, 0, 1.4))
+        if self.sfx_callback:
+            self.sfx_callback("throw")
+        return True
 
     def on_held_prop_destroyed(self, prop):
         """Safely detach a held prop if it explodes or is destroyed while being carried."""
@@ -750,12 +836,51 @@ class PuppetCharacter:
 
         return True
 
+    def take_damage(self, amount, source="generic"):
+        if amount <= 0.0 or self.respawn_timer > 0.0:
+            return False
+        self.health = max(0.0, self.health - amount)
+        if self.health <= 0.0:
+            self.health = 0.0
+            self.trigger_knockout(PLAYER_RESPAWN_TIME)
+            self.respawn_timer = PLAYER_RESPAWN_TIME
+            return True
+        return False
+
+    def respawn_at(self, pos=None):
+        if pos is None:
+            pos = self._spawn_pos
+        spawn_z = pos.z + (TORSO_HEIGHT + PELVIS_HEIGHT + LEG_LENGTH) * 0.5 + 0.4
+        self.root_np.setPos(pos.x, pos.y, spawn_z)
+        self.physics_body.setLinearVelocity(Vec3(0, 0, 0))
+        self.physics_body.setAngularVelocity(Vec3(0, 0, 0))
+        self.health = PLAYER_MAX_HEALTH
+        self.balance = MAX_BALANCE
+        self.knockout_timer = 0.0
+        self.respawn_timer = 0.0
+        self.dizzy_meter = 0.0
+        self.footing = True
+        self.on_ground = True
+        self.just_respawned = True
+        self.blink_val = 0.0
+        self.torso_pivot.setHpr(0, 0, 0)
+        self.torso_hpr_spring.reset((0.0, 0.0, 0.0))
+        self.torso_pos_spring.reset((0.0, 0.0, 0.0))
+
     def take_blast_impact(self, impulse_vec, blast_dist_ratio):
+        if is_bad_vec3(impulse_vec):
+            impulse_vec = Vec3(0, 0, 8)
+        else:
+            impulse_vec = sanitize_vec3(impulse_vec)
+        if impulse_vec.lengthSquared() > PLAYER_BLAST_IMPULSE_CAP * PLAYER_BLAST_IMPULSE_CAP:
+            impulse_vec = impulse_vec.normalized() * PLAYER_BLAST_IMPULSE_CAP
         self.physics_body.setActive(True)
         self.physics_body.applyCentralImpulse(impulse_vec)
-        balance_loss = int(180 * blast_dist_ratio)
+        self.last_external_impulse_time = self.anim_time  # suppress slam-damage false positive
+        balance_loss = int(230 * blast_dist_ratio)
         self.balance = max(0, self.balance - balance_loss)
-        if self.balance < 40:
+        self.take_damage(PLAYER_BLAST_DAMAGE * blast_dist_ratio, source="blast")
+        if self.balance < KNOCKDOWN_BALANCE:
             self.footing = False
             if self.sfx_callback:
                 self.sfx_callback("stun")
@@ -764,6 +889,40 @@ class PuppetCharacter:
                     self.throw_held_object()
                 else:
                     self.held_prop = None
+
+    def trigger_bicycle_kick(self, targets_list):
+        if self.bicycle_kick_timer > 0.0 or self.bicycle_kick_cooldown > 0.0:
+            return False
+        if self.knockout_timer > 0.0 or self.held_prop:
+            return False
+        self.bicycle_kick_timer = BICYCLE_KICK_DURATION
+        self.bicycle_kick_cooldown = BICYCLE_KICK_COOLDOWN
+        if self.sfx_callback:
+            self.sfx_callback("punch_whoosh")
+
+        torso_pos = self.root_np.getPos()
+        fwd = self.get_forward_vector()
+        kick_point = torso_pos + fwd * 0.45 + Vec3(0, 0, -0.05)
+        hit_any = False
+        if targets_list:
+            for target in targets_list:
+                if getattr(target, "is_held", False):
+                    continue
+                t_pos = target.get_pos()
+                to_t = t_pos - kick_point
+                dist = to_t.length()
+                if dist < 1.05 and dist > 0.001 and to_t.normalized().dot(fwd) > 0.05:
+                    impact = (fwd * 0.75 + Vec3(0, 0, 0.55)) * BICYCLE_KICK_IMPULSE
+                    target.apply_impulse(impact, t_pos)
+                    if hasattr(target, "take_damage"):
+                        target.take_damage(16.0, t_pos)
+                    hit_any = True
+        if hit_any and self.sfx_callback:
+            self.sfx_callback("punch_hit")
+        # Small extra hang-time kick
+        cur_v = self.physics_body.getLinearVelocity()
+        self.physics_body.setLinearVelocity(Vec3(cur_v.x + fwd.x * 1.6, cur_v.y + fwd.y * 1.6, max(cur_v.z, 2.2)))
+        return True
 
 
     def trigger_celebration(self, duration=1.5, side="both"):
@@ -789,19 +948,27 @@ class PuppetCharacter:
         rad = math.radians(self.facing)
         return Vec3(-math.sin(rad), math.cos(rad), 0)
 
-    def apply_movement(self, world_mx, world_my, do_jump, is_sprinting, is_shooting_held, dt, cam_yaw, target_3d_point):
+    def apply_movement(self, world_mx, world_my, do_jump, is_sprinting, is_shooting_held, dt, cam_yaw, target_3d_point, targets_list=None):
         self.anim_time += dt
+        if is_bad_vec3(target_3d_point):
+            target_3d_point = self.aim_target_3d
         self.aim_target_3d = target_3d_point
+        self.just_respawned = False
 
-        if self.knockout_timer > 0.0:
-            decay = dt if self.footing else dt * 0.5
+        stunned = self.knockout_timer > 0.0 or self.health <= 0.0
+        if stunned:
+            decay = dt if self.on_ground else dt * 0.5
             self.knockout_timer = max(0.0, self.knockout_timer - decay)
             self.balance = 0
-            self.blink_val = 1.0  # Eyes shut during knockout (spaz_node.cc:3126)
-            self.torso_pivot.setHpr(0, 45.0, 30.0)
-            self.arm_pivots["left"].setHpr(20, -20, -10)
-            self.arm_pivots["right"].setHpr(-20, -20, 10)
-            return
+            self.blink_val = 1.0
+            world_mx = 0.0
+            world_my = 0.0
+            do_jump = False
+            is_shooting_held = False
+            if self.respawn_timer > 0.0:
+                self.respawn_timer = max(0.0, self.respawn_timer - dt)
+                if self.respawn_timer <= 0.0:
+                    self.respawn_at()
 
         if self.punch_timer > 0:
             self.punch_timer = max(0.0, self.punch_timer - dt)
@@ -813,6 +980,10 @@ class PuppetCharacter:
             self.gun_fire_timer = max(0.0, self.gun_fire_timer - dt)
         if self.grenade_cooldown > 0:
             self.grenade_cooldown = max(0.0, self.grenade_cooldown - dt)
+        if self.bicycle_kick_timer > 0:
+            self.bicycle_kick_timer = max(0.0, self.bicycle_kick_timer - dt)
+        if self.bicycle_kick_cooldown > 0:
+            self.bicycle_kick_cooldown = max(0.0, self.bicycle_kick_cooldown - dt)
 
         # ── BALLISTICA FAITHFUL TIMER UPDATES ──
         # Pickup arm-reach gesture timer (spaz_node.cc:2862-2885)
@@ -827,6 +998,33 @@ class PuppetCharacter:
         if self.celebrate_right_timer > 0:
             self.celebrate_right_timer = max(0.0, self.celebrate_right_timer - dt)
 
+        # ── BALLISTICA punch_power_ SWEET SPOT (spaz_node.cc:2087-2097) ──
+        # Evaluates elapsed time within the punch window as a sin wave that peaks
+        # at exactly 100ms (1/3 into the 300ms window) and returns to 0 at 200ms.
+        # Formula: punch_power = 0.7 + 0.3 * sin((elapsed/0.200) * 2π - π/2)
+        # clamped to the 0-200ms window, then locked at 0 outside it.
+        if self.punch_timer > 0.0:
+            since_punch_s = PUNCH_DURATION - self.punch_timer   # seconds elapsed since punch start
+            since_punch_ms = since_punch_s * 1000.0
+            if since_punch_ms < 200.0:
+                t = since_punch_ms / 200.0                      # 0 → 1 over the sweet-spot window
+                self.punch_power = 0.7 + 0.3 * math.sin(t * 2.0 * math.pi - math.pi * 0.5)
+            else:
+                self.punch_power = 0.0
+
+            # Dynamic continuous strike detection (Ballistica spaz_node.cc:3686-3707):
+            # As the character runs/spins, the fist sweeps through space and registers
+            # hits continuously during the active punch window (20ms to 250ms).
+            if 0.02 <= since_punch_s <= 0.25 and targets_list:
+                self._update_punch_hits(targets_list)
+        else:
+            self.punch_power = 0.0
+            self.punch_hit_targets.clear()
+
+        # Slam dispatch cooldown
+        if self.slam_dispatch_cooldown > 0.0:
+            self.slam_dispatch_cooldown = max(0.0, self.slam_dispatch_cooldown - dt)
+
         # Shoulder breathing update (spaz_node.cc:2338-2341)
         is_still = (abs(world_mx) < 0.01 and abs(world_my) < 0.01)
         if is_still:
@@ -836,7 +1034,8 @@ class PuppetCharacter:
 
         # Slower-smoothed angular velocity for neck turn (spaz_node.cc:2057-2059)
         avel = self.angular_vel_y
-        self.a_vel_y_smoothed_more = 0.92 * self.a_vel_y_smoothed_more + 0.08 * avel
+        alpha_avel = 1.0 - math.pow(0.92, dt * 60.0)
+        self.a_vel_y_smoothed_more = (1.0 - alpha_avel) * self.a_vel_y_smoothed_more + alpha_avel * avel
 
         # Exact 2nd-order damped spring recoil decay
         self.gun_recoil_pitch = self.gun_recoil_spring.update(0.0, dt)
@@ -845,9 +1044,9 @@ class PuppetCharacter:
             self.reload_timer -= dt
             if self.reload_timer <= 0:
                 self.is_reloading = False
-                gun = self.get_active_gun()
-                if gun:
-                    gun.reload()
+                reload_gun = self.weapons_inventory.get(self.reload_weapon_slot)
+                if reload_gun:
+                    reload_gun.reload()
 
         if is_shooting_held and self.is_holding_gun():
             active_gun = self.get_active_gun()
@@ -859,21 +1058,24 @@ class PuppetCharacter:
 
         body = self.physics_body
         cur_v = body.getLinearVelocity()
-        was_grounded = self.footing
+        was_grounded = self.on_ground
 
         # Raycast Virtual Pneumatic Ground Suspension Probe (filtered to ignore weapons on floor)
         torso_pos = self.root_np.getPos()
         p_from = Point3(torso_pos.x, torso_pos.y, torso_pos.z + 0.1)
         p_to   = Point3(torso_pos.x, torso_pos.y, torso_pos.z - 1.35)
-        ground_mask = BitMask32.bit(COLLISION_GROUP_GROUND) | BitMask32.bit(COLLISION_GROUP_PROP)
+        ground_mask = BitMask32(RAY_MASK_GROUND)
         ray_res = self.world.rayTestClosest(p_from, p_to, ground_mask)
 
+        knockdown = self.knockout_timer > 0.0 or self.balance < KNOCKDOWN_BALANCE or self.health <= 0.0
         if ray_res.hasHit() and ray_res.getNode() != self.physics_body:
             hit_p = ray_res.getHitPos()
             hit_dist = p_from.z - hit_p.z - 0.1
             self.ground_dist = hit_dist
-            self.ground_normal = ray_res.getHitNormal()
-            self.footing = (hit_dist <= SUSPENSION_REST_DIST + 0.22 and cur_v.z > -7.0)
+            n = ray_res.getHitNormal()
+            self.ground_normal = n if not is_bad_vec3(n) else Vec3(0, 0, 1)
+            self.on_ground = (hit_dist <= SUSPENSION_REST_DIST + 0.22 and cur_v.z > -7.0)
+            self.footing = self.on_ground and not knockdown
 
             if self.footing and not do_jump:
                 f_susp = calculate_ground_suspension_force(hit_dist, SUSPENSION_REST_DIST, cur_v.z, SUSPENSION_K, SUSPENSION_C)
@@ -881,32 +1083,38 @@ class PuppetCharacter:
                 body.applyCentralForce(Vec3(0, 0, f_susp))
 
                 # Dynamic slope slip force
-                slip_force, slope_deg = calculate_slope_slip_force(self.ground_normal, mass=6.0, gravity=GRAVITY, max_walkable_angle_deg=MAX_WALKABLE_SLOPE)
+                slip_force, slope_deg = calculate_slope_slip_force(self.ground_normal, mass=CHARACTER_MASS, gravity=GRAVITY, max_walkable_angle_deg=MAX_WALKABLE_SLOPE)
                 if slip_force.lengthSquared() > 0.05:
                     body.applyCentralForce(slip_force)
         else:
+            self.on_ground = False
             self.footing = False
             self.ground_normal = Vec3(0, 0, 1)
 
         # Procedural Landing Squash Impact (Overgrowth Dynamic Deformation)
-        if not was_grounded and self.footing:
+        if not was_grounded and self.on_ground:
             self.squash_system.trigger_landing_squash(cur_v.z)
+            impact_speed = abs(min(0.0, cur_v.z))
+            if impact_speed > FALL_DAMAGE_SPEED:
+                self.take_damage((impact_speed - FALL_DAMAGE_SPEED) * FALL_DAMAGE_SCALE, source="fall")
 
-        # Dynamic footing & balance meter update
-        if self.footing:
-            if self.balance < 100: self.balance += 20
-            elif self.balance < 235: self.balance += 20
-            elif self.balance < MAX_BALANCE: self.balance += 1
-        else:
-            if self.balance > 100: self.balance -= 20
-            elif self.balance > 0: self.balance -= 5
+        # Dynamic footing & balance meter update (recover only while actually on the ground)
+        if self.knockout_timer <= 0.0 and self.health > 0.0:
+            if self.on_ground:
+                rate = dt * 60.0
+                if self.balance < 100: self.balance = min(MAX_BALANCE, self.balance + 20 * rate)
+                elif self.balance < 235: self.balance = min(MAX_BALANCE, self.balance + 20 * rate)
+                elif self.balance < MAX_BALANCE: self.balance = min(MAX_BALANCE, self.balance + 1 * rate)
+            else:
+                rate = dt * 60.0
+                if self.balance > 100: self.balance = max(0.0, self.balance - 20 * rate)
+                elif self.balance > 0: self.balance = max(0.0, self.balance - 5 * rate)
 
         # Biomechanical acceleration & forward load tracking
         cur_planar_vel = Vec3(cur_v.x, cur_v.y, 0)
         accel_vec = (cur_planar_vel - self.prev_planar_vel) / max(0.001, dt)
         fwd = self.get_forward_vector()
         self.forward_accel = accel_vec.dot(fwd)
-        self.prev_planar_vel = cur_planar_vel
 
         delta_vz = cur_v.z - self.prev_vel_z
         self.prev_vel_z = cur_v.z
@@ -918,16 +1126,42 @@ class PuppetCharacter:
         else:
             self.head_jolt_pitch *= max(0.0, 1.0 - dt * 8.0)
 
+        # ── BALLISTICA HEAD SLAM IMPACT DAMAGE (spaz_node.cc:2282-2313) ──
+        # Full 3D velocity jolt detection: if the character decelerates hard and fast
+        # (not from a blast/jump — those are tagged via last_external_impulse_time),
+        # treat it as hitting a wall or prop edge and accumulate body damage.
+        cur_full_vel = Vec3(cur_v.x, cur_v.y, cur_v.z)
+        vel_delta = cur_full_vel - self.prev_full_vel
+        jolt_len = vel_delta.length()
+        # Only accumulate if: jolt large enough, not a recent external impulse,
+        # not airborne free-fall (z delta dominates), and alive + not already knocked out
+        time_since_external = self.anim_time - self.last_external_impulse_time
+        mostly_horizontal = (abs(vel_delta.z) < vel_delta.length() * 0.85) if vel_delta.length() > 0.01 else True
+        if (jolt_len > 6.0
+                and time_since_external > 0.30
+                and mostly_horizontal
+                and self.knockout_timer <= 0.0
+                and self.health > 0.0):
+            self.slam_damage_accum += (jolt_len - 6.0) * 1.8
+        # Dispatch accumulated slam damage after cooldown
+        if self.slam_damage_accum > 0.0 and self.slam_dispatch_cooldown <= 0.0:
+            self.take_damage(self.slam_damage_accum, source="slam")
+            self.slam_damage_accum = 0.0
+            self.slam_dispatch_cooldown = 0.50
+        self.prev_full_vel = cur_full_vel
+
         is_moving = (abs(world_mx) > 0.01 or abs(world_my) > 0.01)
         horiz_speed = math.hypot(cur_v.x, cur_v.y) if is_moving else 0.0
 
         # Ballistica input derivative smoothing for sharp vs gentle direction changes (spaz_node.cc:2034-2046)
         diff_x = world_mx - self.prev_input_x
         diff_y = world_my - self.prev_input_y
-        self.diff_smooth_x = 0.93 * self.diff_smooth_x + 0.07 * diff_x
-        self.diff_smooth_y = 0.93 * self.diff_smooth_y + 0.07 * diff_y
-        self.diff_smoother_x = 0.983 * self.diff_smoother_x + 0.017 * diff_x
-        self.diff_smoother_y = 0.983 * self.diff_smoother_y + 0.017 * diff_y
+        alpha_diff = 1.0 - math.pow(0.93, dt * 60.0)
+        self.diff_smooth_x = (1.0 - alpha_diff) * self.diff_smooth_x + alpha_diff * diff_x
+        self.diff_smooth_y = (1.0 - alpha_diff) * self.diff_smooth_y + alpha_diff * diff_y
+        alpha_smoother = 1.0 - math.pow(0.983, dt * 60.0)
+        self.diff_smoother_x = (1.0 - alpha_smoother) * self.diff_smoother_x + alpha_smoother * diff_x
+        self.diff_smoother_y = (1.0 - alpha_smoother) * self.diff_smoother_y + alpha_smoother * diff_y
         self.prev_input_x, self.prev_input_y = world_mx, world_my
 
         # Ballistica momentum steering: 90-degree vector rejection during high-speed runs (spaz_node.cc:1973-2028)
@@ -996,7 +1230,11 @@ class PuppetCharacter:
 
         target_gas = (horiz_speed / speed_limit) if is_moving else 0.0
         smoothing = 0.95 if target_gas > self.run_gas else 0.65
-        self.run_gas = smoothing * self.run_gas + (1.0 - smoothing) * target_gas
+        alpha_gas = 1.0 - math.pow(smoothing, dt * 60.0)
+        self.run_gas = (1.0 - alpha_gas) * self.run_gas + alpha_gas * target_gas
+        # Ballistica: drain run_gas while holding something (spaz_node.cc:1965-1966, per 120hz tick)
+        if self.held_prop:
+            self.run_gas = max(0.0, self.run_gas - dt * 3.0)   # ~0.05 per tick at 60hz
         if not self.footing:
             self.run_gas = max(0.0, self.run_gas - dt * 2.0)
 
@@ -1029,21 +1267,32 @@ class PuppetCharacter:
             target_vx = 0.0
             target_vy = 0.0
 
-        if is_moving:
-            accel = 6.0 if self.ice_mode else ACCEL_RATE
-            new_vx = cur_v.x + (target_vx - cur_v.x) * min(1.0, dt * accel)
-            new_vy = cur_v.y + (target_vy - cur_v.y) * min(1.0, dt * accel)
+        if stunned:
+            damp = min(1.0, dt * KNOCKOUT_VEL_DAMP)
+            new_vx = cur_v.x * (1.0 - damp)
+            new_vy = cur_v.y * (1.0 - damp)
+        elif is_moving:
+            accel = 4.2 if self.ice_mode else ACCEL_RATE
+            blend = min(1.0, dt * accel)
+            if self.ice_mode:
+                blend *= 0.55
+            new_vx = cur_v.x + (target_vx - cur_v.x) * blend
+            new_vy = cur_v.y + (target_vy - cur_v.y) * blend
         else:
-            stop_rate = 3.0 if self.ice_mode else 28.0
+            stop_rate = 1.6 if self.ice_mode else 28.0
             new_vx = cur_v.x * max(0.0, 1.0 - dt * stop_rate)
             new_vy = cur_v.y * max(0.0, 1.0 - dt * stop_rate)
-            if abs(new_vx) < 0.05: new_vx = 0.0
-            if abs(new_vy) < 0.05: new_vy = 0.0
+            if not self.ice_mode:
+                if abs(new_vx) < 0.05: new_vx = 0.0
+                if abs(new_vy) < 0.05: new_vy = 0.0
 
-        body.setLinearVelocity(Vec3(new_vx, new_vy, cur_v.z))
+        # Preserve any vertical collision impulse Bullet resolved AFTER our last setLinearVelocity.
+        # Without this, hard-setting vx/vy each frame strips prop push-back and causes clipping jitter.
+        post_v = body.getLinearVelocity()
+        body.setLinearVelocity(Vec3(new_vx, new_vy, post_v.z))
 
         # Kinetic Energy & Velocity Safety Clamp
-        safe_v, safe_w = clamp_kinetic_energy(body.getLinearVelocity(), body.getAngularVelocity(), 6.0, MAX_KINETIC_ENERGY)
+        safe_v, safe_w = clamp_kinetic_energy(body.getLinearVelocity(), body.getAngularVelocity(), CHARACTER_MASS, MAX_KINETIC_ENERGY)
         body.setLinearVelocity(safe_v)
         body.setAngularVelocity(safe_w)
 
@@ -1061,11 +1310,12 @@ class PuppetCharacter:
                 prev_ang_m=self.punch_mom_ang_m,
                 prev_lin_d=self.punch_mom_lin_d,
                 prev_lin_m=self.punch_mom_lin_m,
+                dt=dt,
             )
         )
 
 
-        if do_jump and self.jump_ready and self.footing:
+        if do_jump and self.jump_ready and self.on_ground and not knockdown:
             body.setLinearVelocity(Vec3(new_vx, new_vy, JUMP_VELOCITY))
             self.jump_ready = False
             self.squash_system.trigger_jump_stretch(1.24)
@@ -1074,6 +1324,9 @@ class PuppetCharacter:
             if self.dust_callback:
                 t_pos = self.root_np.getPos()
                 self.dust_callback((t_pos.x, t_pos.y, 0.02))
+        elif do_jump and self.jump_ready and not self.on_ground and not knockdown:
+            self.trigger_bicycle_kick(targets_list)
+            self.jump_ready = False
 
         if not do_jump:
             self.jump_ready = True
@@ -1108,7 +1361,8 @@ class PuppetCharacter:
 
                 gun_pos = torso_pos + stance_offset + curr_sway
                 gun.set_pos(gun_pos)
-                gun.look_at(target_3d_point)
+                if not is_bad_vec3(target_3d_point) and (sanitize_vec3(target_3d_point) - gun_pos).lengthSquared() > 0.01:
+                    gun.look_at(target_3d_point)
                 gun.set_hpr(gun.np.getHpr() + wep_rot)
             else:
                 holster_socket = self.back_holster_sockets[slot_idx]
@@ -1155,7 +1409,15 @@ class PuppetCharacter:
                 angle = self.eyelid_angle if eye["side"] == "left" else -self.eyelid_angle
                 eye["socket"].setR(angle)
 
+        self._cached_fwd = self.get_forward_vector()
         self._update_layered_animation(dt, horiz_speed, is_sprinting, target_3d_point)
+        if self.knockout_timer > 0.0 or self.health <= 0.0:
+            self.torso_pivot.setHpr(0, 45.0, 30.0)
+            self.arm_pivots["left"].setHpr(20, -20, -10)
+            self.arm_pivots["right"].setHpr(-20, -20, 10)
+            self.head_pivot.setHpr(0, 18.0, 0)
+        _cv = self.physics_body.getLinearVelocity()
+        self.prev_planar_vel = Vec3(_cv.x, _cv.y, 0)
 
     def _update_layered_animation(self, dt, speed, is_sprinting, target_3d_point):
         # ── PROCEDURAL ANKLE IK (Terrain Slope Alignment) ──
@@ -1192,21 +1454,21 @@ class PuppetCharacter:
                 l_knee_flex = (l_z / max(0.001, effective_step_height)) * 48.0
                 r_knee_flex = (r_z / max(0.001, effective_step_height)) * 48.0
 
-                self.leg_pivots["left"].setHpr(0, l_hip_pitch + foot_p, foot_r)
+                self.leg_pivots["left"].setHpr(0, l_hip_pitch, 0)
                 self.knee_pivots["left"].setHpr(0, l_knee_flex, 0)
                 self.ankle_pivots["left"].setHpr(0, -(l_hip_pitch + l_knee_flex) + foot_p, foot_r)
 
-                self.leg_pivots["right"].setHpr(0, r_hip_pitch + foot_p, foot_r)
+                self.leg_pivots["right"].setHpr(0, r_hip_pitch, 0)
                 self.knee_pivots["right"].setHpr(0, r_knee_flex, 0)
                 self.ankle_pivots["right"].setHpr(0, -(r_hip_pitch + r_knee_flex) + foot_p, foot_r)
             else:
-                self.leg_pivots["left"].setHpr(0, foot_p, foot_r)
+                self.leg_pivots["left"].setHpr(0, 0, 0)
                 self.knee_pivots["left"].setHpr(0, 0, 0)
-                self.ankle_pivots["left"].setHpr(0, 0, 0)
+                self.ankle_pivots["left"].setHpr(0, foot_p, foot_r)
 
-                self.leg_pivots["right"].setHpr(0, foot_p, foot_r)
+                self.leg_pivots["right"].setHpr(0, 0, 0)
                 self.knee_pivots["right"].setHpr(0, 0, 0)
-                self.ankle_pivots["right"].setHpr(0, 0, 0)
+                self.ankle_pivots["right"].setHpr(0, foot_p, foot_r)
         else:
             self.gait_phase -= dt * 10.0
             # Ballistica counter-rotating leg flail when airborne with knee articulation (spaz_node.cc:2431-2457)
@@ -1218,6 +1480,15 @@ class PuppetCharacter:
             self.leg_pivots["right"].setHpr(0, -r_pitch, r_roll)
             self.knee_pivots["right"].setHpr(0, max(15.0, abs(r_pitch) * 0.6), 0)
             self.ankle_pivots["right"].setHpr(0, r_pitch * 0.4, 0)
+
+        if self.bicycle_kick_timer > 0.0:
+            prog = 1.0 - (self.bicycle_kick_timer / max(0.001, BICYCLE_KICK_DURATION))
+            kick_p = -78.0 * math.sin(prog * math.pi)
+            self.leg_pivots["right"].setHpr(0, kick_p, 8.0)
+            self.knee_pivots["right"].setHpr(0, 28.0 + 30.0 * (1.0 - abs(math.sin(prog * math.pi))), 0)
+            self.ankle_pivots["right"].setHpr(0, -kick_p * 0.3, 0)
+            self.leg_pivots["left"].setHpr(0, 22.0, -10.0)
+            self.knee_pivots["left"].setHpr(0, 18.0, 0)
 
         # ── INVERTED PENDULUM BIOMECHANICAL BANKING & ACCELERATION PITCH ──
         bank_roll = calculate_centrifugal_bank_angle(speed, self.angular_vel_y, abs(GRAVITY), BANK_MAX_DEG)
@@ -1274,7 +1545,7 @@ class PuppetCharacter:
                 torso_bob   = abs(math.sin(stride_phase)) * (0.05 if is_sprinting else 0.04) * gas
 
                 # Ballistica acceleration tilt & gait roll sway (spaz_node.cc:3344-3378, 3449-3456)
-                fwd = self.get_forward_vector()
+                fwd = self._cached_fwd
                 rgt = Vec3(fwd.y, -fwd.x, 0)
                 cur_v = self.physics_body.getLinearVelocity()
                 accel_fwd = self.forward_accel
@@ -1378,7 +1649,7 @@ class PuppetCharacter:
             punch_right  = self.punch_right,
         )
 
-        fwd = self.get_forward_vector()
+        fwd = self._cached_fwd
         rgt = Vec3(fwd.y, -fwd.x, 0)
         up  = Vec3(0, 0, 1)
         torso_pos = self.root_np.getPos()
@@ -1530,6 +1801,12 @@ class PuppetCharacter:
                         self.arm_pivots["left"].setHpr(0, l_p, l_r)
                         self.elbow_pivots["left"].setHpr(0, l_elb, 0)
 
+        elif self.bicycle_kick_timer > 0.0:
+            self.arm_pivots["left"].setHpr(0, 32.0, -18.0)
+            self.elbow_pivots["left"].setHpr(0, -40.0, 0)
+            self.arm_pivots["right"].setHpr(0, -55.0, 12.0)
+            self.elbow_pivots["right"].setHpr(0, -25.0, 0)
+
         elif self.pickup_reach_timer > 0.0 and not self.held_prop:
             # ── BALLISTICA PICKUP REACH GESTURE (spaz_node.cc:2862-2885) ──
             l_xyz, r_xyz, stiff, damp = calculate_ballistica_pickup_reach_anchors(self.pickup_swipe_timer)
@@ -1643,7 +1920,7 @@ class PuppetCharacter:
             self._orient_downward_joint(self.elbow_pivots["right"], r_target, r_elbow)
 
         # Synchronize arm spring states when IK overrides are active so transitions back are seamless
-        if self.is_holding_gun() or self.held_prop or self.punch_timer > 0.0 or (self.pickup_reach_timer > 0.0 and not self.held_prop) or self.throw_timer > 0.0 or (self.celebrate_left_timer > 0.0 or self.celebrate_right_timer > 0.0) or not self.footing:
+        if self.is_holding_gun() or self.held_prop or self.punch_timer > 0.0 or self.bicycle_kick_timer > 0.0 or (self.pickup_reach_timer > 0.0 and not self.held_prop) or self.throw_timer > 0.0 or (self.celebrate_left_timer > 0.0 or self.celebrate_right_timer > 0.0) or not self.footing:
             cur_l = self.arm_pivots["left"].getHpr()
             cur_r = self.arm_pivots["right"].getHpr()
             self.arm_l_spring.reset(pos=Vec3(0, cur_l.y, cur_l.z), vel=Vec3(0, 0, 0))
@@ -1654,3 +1931,12 @@ class PuppetCharacter:
 
     def get_torso_pos(self):
         return self.root_np.getPos()
+
+    def destroy(self):
+        """Safely remove all physics bodies and scene graph nodes."""
+        if self.world and getattr(self, "physics_body", None):
+            self.world.removeRigidBody(self.physics_body)
+        if getattr(self, "root_np", None) and not self.root_np.isEmpty():
+            self.root_np.removeNode()
+        if getattr(self, "ik_helper_np", None) and not self.ik_helper_np.isEmpty():
+            self.ik_helper_np.removeNode()
