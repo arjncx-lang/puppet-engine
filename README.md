@@ -115,3 +115,14 @@ puppet-engine/
 ## 📜 License
 
 This project is licensed under the [MIT License](LICENSE). Feel free to learn from it, build on top of it, or use it in your own creative projects!
+
+---
+
+## FAQ
+
+- **What is PuppetEngine?**
+  PuppetEngine is a free, open-source 3D procedural physics and tactical sandbox game engine built from scratch in pure Python.
+- **Can I run and customize PuppetEngine locally?**
+  Yes. Clone the repository, install the dependencies in 
+equirements.txt, and run main.py or 
+un.bat.
